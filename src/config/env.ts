@@ -117,6 +117,17 @@ export const env = {
     geminiApiKey:
       process.env.GEMINI_API_KEY ?? "",
 
+    /**
+     * Optional relay for Gemini calls (e.g. https://<app>.vercel.app/api/gemini).
+     * Needed when the server's region is blocked by Gemini
+     * ("User location is not supported"). Requires GEMINI_RELAY_SECRET.
+     */
+    geminiRelayUrl:
+      (process.env.GEMINI_RELAY_URL ?? "").trim(),
+
+    geminiRelaySecret:
+      (process.env.GEMINI_RELAY_SECRET ?? "").trim(),
+
     geminiChatModel:
       process.env.GEMINI_CHAT_MODEL ??
       "gemini-3.5-flash",

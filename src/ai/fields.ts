@@ -1,3 +1,4 @@
+import { geminiRequestHeaders, geminiUrl } from "./gemini.js"
 import axios from "axios"
 import { Prisma } from "@prisma/client"
 import { env } from "../config/env.js"
@@ -307,7 +308,7 @@ async function callGeminiJson(input: string): Promise<unknown> {
 
   const request = () =>
     axios.post(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      geminiUrl(`v1beta/models/${model}:generateContent`),
       {
         systemInstruction: { parts: [{ text: INSTRUCTIONS }] },
         contents: [{ role: "user", parts: [{ text: input }] }],
@@ -318,10 +319,7 @@ async function callGeminiJson(input: string): Promise<unknown> {
         },
       },
       {
-        headers: {
-          "x-goog-api-key": env.ai.geminiApiKey,
-          "Content-Type": "application/json",
-        },
+        headers: geminiRequestHeaders(),
         timeout: 30_000,
       },
     )

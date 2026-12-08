@@ -1,3 +1,4 @@
+import { geminiRequestHeaders, geminiUrl } from "./gemini.js"
 import axios from "axios"
 import { env } from "../config/env.js"
 import { createNdjsonParser, createSseParser } from "../services/ai/stream.js"
@@ -173,16 +174,7 @@ export interface AIProvider {
  * The API key is intentionally NOT placed in the URL.
  */
 function geminiHeaders() {
-  if (!env.ai.geminiApiKey) {
-    throw new Error(
-      "GEMINI_API_KEY is not configured"
-    )
-  }
-
-  return {
-    "x-goog-api-key": env.ai.geminiApiKey,
-    "Content-Type": "application/json",
-  }
+  return geminiRequestHeaders()
 }
 
 /**
@@ -221,7 +213,7 @@ const gemini: AIProvider = {
 
       const { data } = await withRetry(() =>
         axios.post(
-          "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents",
+          geminiUrl("v1beta/models/gemini-embedding-001:batchEmbedContents"),
           {
             requests: batch.map((text) => ({
               model: "models/gemini-embedding-001",
@@ -280,7 +272,7 @@ const gemini: AIProvider = {
 
     const { data } = await withRetry(() =>
       axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        geminiUrl(`v1beta/models/${model}:generateContent`),
         {
           systemInstruction: {
             parts: [
@@ -370,7 +362,7 @@ const gemini: AIProvider = {
     })
 
     await postStream(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+      geminiUrl(`v1beta/models/${model}:streamGenerateContent?alt=sse`),
       {
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: "user", parts: [{ text: user }] }],
@@ -419,7 +411,7 @@ const gemini: AIProvider = {
 
     const { data } = await withRetry(() =>
       axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        geminiUrl(`v1beta/models/${model}:generateContent`),
         {
           contents: [
             {
@@ -723,7 +715,7 @@ export async function quickComplete(
 
   const request = (withThinkingOff: boolean) =>
     axios.post(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      geminiUrl(`v1beta/models/${model}:generateContent`),
       {
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ role: "user", parts: [{ text: user }] }],
