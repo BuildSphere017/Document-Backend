@@ -80,7 +80,7 @@ function geminiHeaders() {
  * GEMINI_CHAT_MODEL
  *
  * Recommended:
- * GEMINI_CHAT_MODEL=gemini-3.5-flash
+ * GEMINI_CHAT_MODEL=gemini-2.5-flash
  */
 const gemini: AIProvider = {
   /**
@@ -107,6 +107,7 @@ const gemini: AIProvider = {
         axios.post(
           "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
           {
+            model: "models/gemini-embedding-001",
             content: {
               parts: [
                 {
