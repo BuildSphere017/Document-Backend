@@ -698,9 +698,14 @@ const providers: Record<
  * follow-up rewriting). Gemini only; returns null for other providers or
  * when the provider isn't configured, so callers can skip the step.
  *
- * Model: GEMINI_FAST_MODEL, falling back to GEMINI_CHAT_MODEL.
+ * Model: GEMINI_FAST_MODEL (default gemini-3.5-flash-lite — cheap, no thinking).
  * Never retries — these steps are optional and must stay fast.
  */
+/** Cheap model for background steps (rerank, rewrite, translate, field extraction). */
+export function geminiFastModel(): string {
+  return (process.env.GEMINI_FAST_MODEL || "gemini-3.5-flash-lite").trim()
+}
+
 let quickThinkingOff = true
 
 export async function quickComplete(
@@ -710,7 +715,7 @@ export async function quickComplete(
 ): Promise<string | null> {
   if (env.ai.provider !== "gemini" || !env.ai.geminiApiKey) return null
 
-  const model = (process.env.GEMINI_FAST_MODEL || env.ai.geminiChatModel || "").trim()
+  const model = geminiFastModel()
   if (!model) return null
 
   const request = (withThinkingOff: boolean) =>

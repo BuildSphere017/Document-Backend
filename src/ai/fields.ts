@@ -2,7 +2,7 @@ import { geminiRequestHeaders, geminiUrl } from "./gemini.js"
 import axios from "axios"
 import { Prisma } from "@prisma/client"
 import { env } from "../config/env.js"
-import { getAIProvider } from "./ai.provider.js"
+import { geminiFastModel, getAIProvider } from "./ai.provider.js"
 
 /**
  * Structured "key fields" for a document (party, PO number, date, amount…),
@@ -304,7 +304,7 @@ function buildInput(text: string, title: string, fileName: string): string {
 }
 
 async function callGeminiJson(input: string): Promise<unknown> {
-  const model = env.ai.geminiChatModel
+  const model = geminiFastModel()
 
   const request = () =>
     axios.post(

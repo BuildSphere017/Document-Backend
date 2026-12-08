@@ -12,7 +12,9 @@ import type { ChunkHit } from "./shared.js"
  */
 
 const RERANK_TIMEOUT_MS = 8_000
-const SNIPPET_CHARS = 600
+const SNIPPET_CHARS = 400
+/** Max passages sent for scoring (keeps each rerank call small and cheap). */
+const MAX_RERANK_INPUT = 20
 /** Passages scoring below this are dropped (if enough remain). */
 const MIN_SCORE = 3
 
@@ -92,7 +94,8 @@ export async function rerankHits(
 ): Promise<ChunkHit[]> {
   if (hits.length <= keep || !rerankEnabled()) return hits.slice(0, keep)
 
-  const passages = hits
+  const candidates = hits.slice(0, MAX_RERANK_INPUT)
+  const passages = candidates
     .map(
       (hit, index) =>
         `[${index + 1}] ${hit.title}${hit.page ? ` (page ${hit.page})` : ""}\n${(hit.content ?? "")
@@ -115,9 +118,9 @@ export async function rerankHits(
 
     if (!text) return hits.slice(0, keep)
 
-    const reranked = applyRerank(hits, parseRerankScores(text, hits.length), keep)
+    const reranked = applyRerank(candidates, parseRerankScores(text, candidates.length), keep)
     console.log(
-      `[ai:rerank] "${logSnippet(question)}" ${hits.length}→${reranked.length} in ${Date.now() - started}ms`
+      `[ai:rerank] "${logSnippet(question)}" ${candidates.length}→${reranked.length} in ${Date.now() - started}ms`
     )
     return reranked
   } catch (error: any) {
