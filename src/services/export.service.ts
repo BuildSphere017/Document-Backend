@@ -40,16 +40,24 @@ export const exportService = {
       where: {
         deletedAt: null,
       },
-      include: {
-        category: true,
+      // Only the columns exported (never load extractedText here).
+      select: {
+        title: true,
+        fileType: true,
+        size: true,
+        status: true,
+        keyword: true,
+        createdAt: true,
+        downloadCount: true,
+        category: { select: { name: true } },
         uploadedBy: {
           select: {
             fullName: true,
           },
         },
         tags: {
-          include: {
-            tag: true,
+          select: {
+            tag: { select: { name: true } },
           },
         },
       },

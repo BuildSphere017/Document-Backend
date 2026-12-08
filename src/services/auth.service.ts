@@ -34,9 +34,9 @@ const publicUser = (u: {
   updatedAt: u.updatedAt,
 })
 
-const sign = (userId: string, role: string) =>
+const sign = (userId: string, role: string, tokenVersion: number) =>
   jwt.sign(
-    { sub: userId, role },
+    { sub: userId, role, tv: tokenVersion },
     env.jwtSecret,
     { expiresIn: env.jwtExpiresIn } as jwt.SignOptions,
   )
@@ -54,7 +54,18 @@ const timed = async <T>(
   }
 }
 
+/** bcrypt hash of a random string, used to equalise timing for unknown usernames. */
+const DUMMY_HASH = bcrypt.hashSync("dummy-password-for-timing", 10)
+
 export const authService = {
+  /** Revoke every token issued to this user so far. */
+  async revokeTokens(userId: string) {
+    await prisma.user.update({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    })
+  },
+
   async login(input: LoginInput, ip?: string) {
     const totalStart = Date.now()
 
@@ -78,16 +89,15 @@ export const authService = {
           lastLoginAt: true,
           createdAt: true,
           updatedAt: true,
+          tokenVersion: true,
         },
       }),
     )
 
     if (!user) {
+      // Spend similar time as a real check so usernames can't be probed by timing.
+      await bcrypt.compare(input.password, DUMMY_HASH)
       throw ApiError.unauthorized("Invalid username or password")
-    }
-
-    if (user.status === "DISABLED") {
-      throw ApiError.forbidden("This account has been disabled")
     }
 
     const valid = await timed(
@@ -97,6 +107,11 @@ export const authService = {
 
     if (!valid) {
       throw ApiError.unauthorized("Invalid username or password")
+    }
+
+    // Only reveal "disabled" to someone who knows the password.
+    if (user.status === "DISABLED") {
+      throw ApiError.forbidden("This account has been disabled")
     }
 
     void prisma.user
@@ -115,7 +130,7 @@ export const authService = {
       ip,
     })
 
-    const accessToken = sign(user.id, user.role)
+    const accessToken = sign(user.id, user.role, user.tokenVersion)
 
     console.log(`[Auth] login total: ${Date.now() - totalStart}ms`)
 

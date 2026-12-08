@@ -18,7 +18,12 @@ export const folderController = {
 
   async getById(req: Request, res: Response) {
     res.json(
-      serialize(await folderService.getById(req.params.id))
+      serialize(
+        await folderService.getById(req.params.id, {
+          id: req.user!.id,
+          role: req.user!.role,
+        }),
+      )
     )
   },
 

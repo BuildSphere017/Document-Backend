@@ -48,6 +48,7 @@ enum ActivityAction {
   AI_SEARCH
   LINK_VIEW
   EXPORT
+  AI_FEEDBACK
 }
 
 model User {
@@ -64,6 +65,8 @@ model User {
   avatarUrl    String?
   storageUsed  BigInt      @default(0)
   lastLoginAt  DateTime?
+  /// Bumped on logout / password change to revoke previously issued JWTs.
+  tokenVersion Int         @default(0)
 
   documents      Document[]        @relation("UploadedBy")
   versions       DocumentVersion[]
@@ -121,7 +124,11 @@ model Folder {
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
 
-  @@unique([parentId, name])
+  // Name uniqueness among ACTIVE folders (incl. root, where parentId is NULL)
+  // is enforced by a partial unique index in prisma/sql/02_hardening.sql.
+  // A plain @@unique([parentId, name]) blocked re-creating deleted folders
+  // and was not enforced for root folders.
+  @@index([parentId, name])
   @@index([parentId])
   @@index([createdById])
   @@index([deletedAt])
@@ -164,6 +171,17 @@ model Document {
   downloadCount Int       @default(0)
   isPinned      Boolean   @default(false)
 
+  // Structured key fields extracted by AI at processing time
+  // (see src/ai/fields.ts; SQL: prisma/sql/03_document_fields.sql).
+  fields            Json?
+  docKind           String?
+  partyName         String?
+  referenceNumber   String?
+  documentDate      DateTime? @db.Date
+  amount            Float?
+  currency          String?
+  fieldsExtractedAt DateTime?
+
   categoryId String?
   category   Category? @relation(fields: [categoryId], references: [id])
 
@@ -187,6 +205,12 @@ model Document {
   @@index([folderId])
   @@index([checksum])
   @@index([status])
+  @@index([deletedAt, createdAt])
+  @@index([uploadedById])
+  @@index([docKind])
+  @@index([referenceNumber])
+  @@index([documentDate])
+  @@index([amount])
 }
 
 model DocumentVersion {
@@ -269,6 +293,7 @@ model Share {
   createdAt DateTime @default(now())
 
   @@index([token])
+  @@index([documentId])
 }
 
 model ActivityLog {
@@ -288,6 +313,7 @@ model ActivityLog {
 
   @@index([action])
   @@index([createdAt])
+  @@index([userId])
 }
 
 model Notification {

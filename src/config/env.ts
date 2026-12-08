@@ -1,36 +1,56 @@
 import "dotenv/config"
+import { validateJwtSecret } from "./jwtSecret.js"
 
-function required(key: string, fallback?: string): string {
-  const val = process.env[key] ?? fallback
+const isProduction = process.env.NODE_ENV === "production"
 
-  if (val === undefined) {
-    throw new Error(`Missing required env var: ${key}`)
+/**
+ * JWT secret must be present and strong. In production the server refuses
+ * to start with a weak/placeholder secret; in development it only warns.
+ */
+function loadJwtSecret(): string {
+  const { value, problem, fatal } = validateJwtSecret(
+    process.env.JWT_SECRET,
+    isProduction,
+  )
+
+  if (problem) {
+    if (fatal) {
+      throw new Error(`${problem}. Generate one with: openssl rand -hex 32`)
+    }
+
+    console.warn(`[env] WARNING: ${problem} (allowed in development only)`)
   }
 
-  return val
+  return value
 }
 
 export const env = {
   nodeEnv: process.env.NODE_ENV ?? "development",
 
-  isProd:
-    process.env.NODE_ENV === "production",
+  isProd: isProduction,
 
   port:
     Number(process.env.PORT ?? 4000),
 
   corsOrigin:
     (process.env.CORS_ORIGIN ??
-      "http://localhost:5173").split(","),
+      "http://localhost:5173")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean),
 
-  jwtSecret:
-    required(
-      "JWT_SECRET",
-      "dev-insecure-secret-change-me"
-    ),
+  jwtSecret: loadJwtSecret(),
 
   jwtExpiresIn:
-    process.env.JWT_EXPIRES_IN ?? "7d",
+    process.env.JWT_EXPIRES_IN ?? "1d",
+
+  /** Optional cookie domain for the auth cookie (normally leave unset). */
+  cookieDomain:
+    (process.env.COOKIE_DOMAIN ?? "").trim() || undefined,
+
+  /** Also return the JWT in the login body (for scripts / non-browser clients). */
+  authReturnToken:
+    process.env.AUTH_RETURN_TOKEN === "true",
 
   storageLimitGb:
     Number(
@@ -40,6 +60,18 @@ export const env = {
   maxFileSizeMb:
     Number(
       process.env.MAX_FILE_SIZE_MB ?? 25
+    ),
+
+  /** Max pages rendered + OCR'd per scanned PDF. */
+  ocrMaxPages:
+    Number(
+      process.env.OCR_MAX_PAGES ?? 30
+    ),
+
+  /** Max files per bulk upload request. */
+  bulkUploadMaxFiles:
+    Number(
+      process.env.BULK_UPLOAD_MAX_FILES ?? 10
     ),
 
   supabase: {

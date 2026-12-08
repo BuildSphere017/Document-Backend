@@ -1,0 +1,127 @@
+import { env } from "../../config/env.js"
+import { quickComplete } from "../../ai/ai.provider.js"
+import { logSnippet } from "./shared.js"
+import type { ChunkHit } from "./shared.js"
+
+/**
+ * Second-stage rerank: an LLM scores each candidate passage 0–10 for how
+ * well it answers the question, and only the best are sent to the answer.
+ * Optional — any failure or timeout keeps the fused order.
+ *
+ * AI_RERANK=true|false (default: on when AI_PROVIDER=gemini).
+ */
+
+const RERANK_TIMEOUT_MS = 8_000
+const SNIPPET_CHARS = 600
+/** Passages scoring below this are dropped (if enough remain). */
+const MIN_SCORE = 3
+
+export function rerankEnabled(): boolean {
+  const flag = (process.env.AI_RERANK ?? "").trim().toLowerCase()
+  if (flag === "false" || flag === "0" || flag === "off") return false
+  if (flag === "true" || flag === "1" || flag === "on") return true
+  return env.ai.provider === "gemini"
+}
+
+/**
+ * Parse the model's JSON into one score per passage (index 0 = passage 1).
+ * Accepts {"scores":[{"i":1,"s":7}]}, {"scores":[7,3]} or a bare array.
+ * Missing / invalid entries become -1.
+ */
+export function parseRerankScores(text: string, count: number): number[] {
+  const scores = new Array<number>(count).fill(-1)
+
+  let data: unknown
+  try {
+    const start = text.search(/[[{]/)
+    data = JSON.parse(start > 0 ? text.slice(start) : text)
+  } catch {
+    return scores
+  }
+
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray((data as any)?.scores)
+      ? (data as any).scores
+      : []
+
+  list.forEach((entry: any, position: number) => {
+    let index: number
+    let score: number
+
+    if (typeof entry === "number") {
+      index = position
+      score = entry
+    } else {
+      index = Number(entry?.i ?? entry?.index ?? entry?.id) - 1
+      score = Number(entry?.s ?? entry?.score)
+    }
+
+    if (Number.isInteger(index) && index >= 0 && index < count && Number.isFinite(score)) {
+      scores[index] = Math.max(0, Math.min(10, score))
+    }
+  })
+
+  return scores
+}
+
+/**
+ * Order hits by score (ties keep the original order), drop weak ones and
+ * keep at most `keep`. If too few pass the bar, the best `minKeep` are kept
+ * anyway so the answer step still has context to judge.
+ * If every score is missing, the original order is returned unchanged.
+ */
+export function applyRerank<T>(hits: T[], scores: number[], keep: number, minKeep = 3): T[] {
+  if (scores.every((score) => score < 0)) return hits.slice(0, keep)
+
+  const ordered = hits
+    .map((hit, index) => ({ hit, index, score: scores[index] ?? -1 }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+
+  const strong = ordered.filter((item) => item.score >= MIN_SCORE)
+  const chosen = strong.length >= minKeep ? strong : ordered.slice(0, minKeep)
+
+  return chosen.slice(0, keep).map((item) => item.hit)
+}
+
+/** Rerank `hits` for `question`; returns at most `keep` hits. Never throws. */
+export async function rerankHits(
+  question: string,
+  hits: ChunkHit[],
+  keep = 8
+): Promise<ChunkHit[]> {
+  if (hits.length <= keep || !rerankEnabled()) return hits.slice(0, keep)
+
+  const passages = hits
+    .map(
+      (hit, index) =>
+        `[${index + 1}] ${hit.title}${hit.page ? ` (page ${hit.page})` : ""}\n${(hit.content ?? "")
+          .replace(/\s+/g, " ")
+          .slice(0, SNIPPET_CHARS)}`
+    )
+    .join("\n\n")
+
+  const started = Date.now()
+
+  try {
+    const text = await quickComplete(
+      "You rank document passages for a company document search. " +
+        "For each passage, score 0-10 how directly it helps answer the question " +
+        "(10 = contains the answer, 0 = unrelated). Judge relevance only. " +
+        'Reply with JSON only: {"scores":[{"i":1,"s":7}, ...]} covering every passage.',
+      `QUESTION: ${question}\n\nPASSAGES:\n\n${passages}`,
+      { json: true, timeoutMs: RERANK_TIMEOUT_MS, maxOutputTokens: 1024 }
+    )
+
+    if (!text) return hits.slice(0, keep)
+
+    const reranked = applyRerank(hits, parseRerankScores(text, hits.length), keep)
+    console.log(
+      `[ai:rerank] "${logSnippet(question)}" ${hits.length}→${reranked.length} in ${Date.now() - started}ms`
+    )
+    return reranked
+  } catch (error: any) {
+    console.warn(`[ai:rerank] skipped (${Date.now() - started}ms):`, error?.message ?? String(error))
+    return hits.slice(0, keep)
+  }
+}

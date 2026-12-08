@@ -12,10 +12,11 @@ export const settingsService = {
     if (!u) throw ApiError.notFound("User not found")
     return u
   },
-  async updateProfile(userId: string, data: { fullName?: string; email?: string; department?: string }) {
+  // Department is NOT self-editable: it controls upload rights and is set by admins.
+  async updateProfile(userId: string, data: { fullName?: string; email?: string }) {
     return prisma.user.update({
       where: { id: userId },
-      data: { fullName: data.fullName, email: data.email || undefined, department: data.department },
+      data: { fullName: data.fullName, email: data.email || undefined },
       select: { id: true, fullName: true, username: true, email: true, role: true, department: true },
     })
   },
@@ -25,7 +26,8 @@ export const settingsService = {
     const ok = await bcrypt.compare(currentPassword, u.passwordHash)
     if (!ok) throw ApiError.badRequest("Current password is incorrect")
     const passwordHash = await bcrypt.hash(newPassword, 12)
-    await prisma.user.update({ where: { id: userId }, data: { passwordHash } })
+    // Revoke all existing sessions; the client must sign in again.
+    await prisma.user.update({ where: { id: userId }, data: { passwordHash, tokenVersion: { increment: 1 } } })
     return { success: true }
   },
   async systemInfo() {

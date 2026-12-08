@@ -108,6 +108,7 @@ export const documentController = {
     const doc = await documentService.upload(req.file, req.body, {
       id: req.user!.id,
       fullName: req.user!.fullName,
+      role: req.user!.role,
     })
 
     res.status(201).json(serialize(doc))
@@ -123,6 +124,7 @@ export const documentController = {
     const data = await documentService.bulkUpload(files, req.body, {
       id: req.user!.id,
       fullName: req.user!.fullName,
+      role: req.user!.role,
     })
 
     res.status(201).json(serialize(data))
@@ -303,31 +305,35 @@ export const documentController = {
   async toggleFavorite(req: Request, res: Response) {
     const data = await favoriteService.toggle(
       req.params.id,
-      req.user!.id,
+      { id: req.user!.id, role: req.user!.role },
     )
 
     res.json(serialize(data))
   },
 
   async listFavorites(req: Request, res: Response) {
-    const data = await favoriteService.list(req.user!.id)
+    const data = await favoriteService.list({
+      id: req.user!.id,
+      role: req.user!.role,
+    })
 
     res.json(serialize(data))
   },
 
   // Tags
   async listTags(req: Request, res: Response) {
-    const data = await tagService.listAll()
+    const data = await tagService.listAll(req.user!)
 
     res.json(serialize(data))
   },
 
   async setTags(req: Request, res: Response) {
-    const { tags } = req.body
+    const { tags } = req.body as { tags: string[] }
 
     const data = await tagService.setForDocument(
       req.params.id,
-      tags ?? [],
+      tags,
+      { id: req.user!.id, role: req.user!.role },
     )
 
     res.json(serialize(data))

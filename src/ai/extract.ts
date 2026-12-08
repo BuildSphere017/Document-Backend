@@ -1,6 +1,14 @@
 import type { FileType } from "@prisma/client"
 import { getAIProvider } from "./ai.provider.js"
 import { env } from "../config/env.js"
+import {
+  groupItemsIntoRows,
+  htmlToTextWithTables,
+  isTableLine,
+  rowsToText,
+  sheetRowsToText,
+  type PositionedText,
+} from "./tables.js"
 
 /**
  * Extract text from supported document types.
@@ -29,7 +37,17 @@ export async function extractText(
     }
 
     if (fileType === "DOCX") {
-      return await extractFromDocx(buffer)
+      // Legacy Word 97-2003 (.doc) files are OLE compound documents,
+      // which mammoth can't read.
+      return isOleCompoundFile(buffer)
+        ? await extractFromLegacyDoc(buffer)
+        : await extractFromDocx(buffer)
+    }
+
+    if (fileType === "PPT") {
+      return isOleCompoundFile(buffer)
+        ? "" // legacy .ppt is no longer accepted on upload
+        : await extractFromPptx(buffer)
     }
 
     if (fileType === "XLSX") {
@@ -95,6 +113,34 @@ async function extractFromPdf(
   if (
     hasUsefulText(parsedText)
   ) {
+    /*
+     * Text PDF: if it contains tables, prefer a layout-aware
+     * extraction that keeps table rows as "a | b | c" lines.
+     */
+    try {
+      const layout =
+        await extractPdfLayout(buffer)
+
+      if (
+        layout.hasTable &&
+        layout.text.length >=
+          parsedText.length * 0.7
+      ) {
+        console.log(
+          `[extract:pdf] table layout detected: ${layout.text.length} chars`
+        )
+
+        return cleanExtractedText(
+          layout.text
+        )
+      }
+    } catch (err) {
+      console.warn(
+        "[extract:pdf] layout extraction failed:",
+        (err as Error).message
+      )
+    }
+
     return parsedText
   }
 
@@ -133,6 +179,83 @@ async function extractFromPdf(
   return parsedText
 }
 
+/** Max pages read for layout (table) extraction of text PDFs. */
+const PDF_LAYOUT_MAX_PAGES = 200
+
+/**
+ * Layout-aware PDF text extraction using pdfjs text positions.
+ * Items are grouped into visual rows; runs of multi-cell rows are
+ * emitted as pipe-delimited table rows. Pages are separated by a
+ * blank line.
+ */
+async function extractPdfLayout(
+  buffer: Buffer
+): Promise<{ text: string; hasTable: boolean }> {
+  const pdfjsLib =
+    await import(
+      "pdfjs-dist/legacy/build/pdf.mjs"
+    )
+
+  const loadingTask =
+    pdfjsLib.getDocument({
+      data: new Uint8Array(buffer),
+      useSystemFonts: true,
+    })
+
+  const pdf =
+    await loadingTask.promise
+
+  const pages: string[] = []
+  let hasTable = false
+
+  try {
+    const pageLimit =
+      Math.min(pdf.numPages, PDF_LAYOUT_MAX_PAGES)
+
+    for (let n = 1; n <= pageLimit; n++) {
+      const page = await pdf.getPage(n)
+
+      try {
+        const content =
+          await page.getTextContent()
+
+        const items: PositionedText[] = []
+
+        for (const raw of content.items as any[]) {
+          if (
+            typeof raw?.str !== "string" ||
+            !Array.isArray(raw.transform)
+          ) {
+            continue
+          }
+
+          items.push({
+            str: raw.str,
+            x: raw.transform[4],
+            y: raw.transform[5],
+            width: Number(raw.width) || 0,
+            height: Math.abs(
+              Number(raw.height) || raw.transform[3] || 0
+            ),
+          })
+        }
+
+        const result =
+          rowsToText(groupItemsIntoRows(items))
+
+        if (result.hasTable) hasTable = true
+        if (result.text) pages.push(result.text)
+      } finally {
+        page.cleanup()
+      }
+    }
+  } finally {
+    await loadingTask.destroy().catch(() => {})
+  }
+
+  return { text: pages.join("\n\n"), hasTable }
+}
+
 /**
  * Check whether extracted text is actually useful.
  */
@@ -158,10 +281,36 @@ function hasUsefulText(
 }
 
 /**
+ * Lazily-created Tesseract worker shared across all pages of one
+ * document (creating a worker per page is slow and memory hungry).
+ */
+class OcrSession {
+  private worker: any = null
+
+  async recognize(buffer: Buffer): Promise<string> {
+    if (!this.worker) {
+      const { createWorker } = await import("tesseract.js")
+      this.worker = await createWorker("eng")
+    }
+
+    const result = await this.worker.recognize(buffer)
+    return result.data.text ?? ""
+  }
+
+  async terminate(): Promise<void> {
+    if (!this.worker) return
+    const worker = this.worker
+    this.worker = null
+    await worker.terminate().catch(() => {})
+  }
+}
+
+/**
  * OCR a scanned PDF page-by-page.
  *
  * Each page is rendered to PNG and then
  * passed through the existing image OCR.
+ * Only the first OCR_MAX_PAGES pages are processed.
  */
 async function extractPdfWithOcr(
   buffer: Buffer
@@ -180,9 +329,20 @@ async function extractPdfWithOcr(
   const pdf =
     await loadingTask.promise
 
-  console.log(
-    `[extract:pdf-ocr] rendering ${pdf.numPages} pages`
+  const pageLimit = Math.max(
+    1,
+    Math.min(pdf.numPages, env.ocrMaxPages)
   )
+
+  console.log(
+    `[extract:pdf-ocr] rendering ${pageLimit} of ${pdf.numPages} pages`
+  )
+
+  if (pageLimit < pdf.numPages) {
+    console.warn(
+      `[extract:pdf-ocr] OCR limited to first ${pageLimit} pages (OCR_MAX_PAGES)`
+    )
+  }
 
   const pageTexts: string[] = []
 
@@ -192,13 +352,18 @@ async function extractPdfWithOcr(
   const canvasModule =
     await import("canvas")
 
+  const ocr = new OcrSession()
+
+  try {
   for (
     let pageNumber = 1;
-    pageNumber <= pdf.numPages;
+    pageNumber <= pageLimit;
     pageNumber++
   ) {
+    let page: any = null
+
     try {
-      const page =
+      page =
         await pdf.getPage(
           pageNumber
         )
@@ -249,7 +414,8 @@ async function extractPdfWithOcr(
       const pageText =
         await extractFromImage(
           imageBuffer,
-          "image/png"
+          "image/png",
+          ocr
         )
 
       const cleanPageText =
@@ -273,7 +439,15 @@ async function extractPdfWithOcr(
         `[extract:pdf-ocr] page ${pageNumber} failed:`,
         (err as Error).message
       )
+    } finally {
+      // Free page resources before rendering the next one.
+      page?.cleanup?.()
     }
+  }
+  } finally {
+    await ocr.terminate()
+    // Releases the document and its worker resources.
+    await loadingTask.destroy().catch(() => {})
   }
 
   return cleanExtractedText(
@@ -281,6 +455,117 @@ async function extractPdfWithOcr(
       "\n\n"
     )
   )
+}
+
+/** OLE2 compound file signature used by legacy .doc / .xls / .ppt. */
+function isOleCompoundFile(buffer: Buffer): boolean {
+  return (
+    buffer.length >= 8 &&
+    buffer.readUInt32BE(0) === 0xd0cf11e0 &&
+    buffer.readUInt32BE(4) === 0xa1b11ae1
+  )
+}
+
+/**
+ * Extract text from a legacy Word 97-2003 (.doc) file.
+ */
+async function extractFromLegacyDoc(
+  buffer: Buffer
+): Promise<string> {
+  const { default: WordExtractor } =
+    await import("word-extractor")
+
+  const doc =
+    await new WordExtractor().extract(buffer)
+
+  return cleanExtractedText(
+    [
+      doc.getHeaders({ includeFooters: true }),
+      doc.getBody(),
+      doc.getTextboxes({
+        includeHeadersAndFooters: false,
+        includeBody: true,
+      }),
+      doc.getFootnotes(),
+      doc.getEndnotes(),
+    ]
+      .filter((part) => part?.trim())
+      .join("\n\n")
+  )
+}
+
+/**
+ * Extract text from PowerPoint (.pptx): every slide's text runs in
+ * slide order, followed by that slide's speaker notes.
+ */
+async function extractFromPptx(
+  buffer: Buffer
+): Promise<string> {
+  const { default: JSZip } =
+    await import("jszip")
+
+  const zip =
+    await JSZip.loadAsync(buffer)
+
+  const slideNumber = (path: string) =>
+    Number(path.match(/(\d+)\.xml$/)?.[1] ?? 0)
+
+  const slidePaths = Object.keys(zip.files)
+    .filter((p) => /^ppt\/slides\/slide\d+\.xml$/.test(p))
+    .sort((a, b) => slideNumber(a) - slideNumber(b))
+
+  const textOf = (xml: string) =>
+    xml
+      .split(/<\/a:p>/)
+      .map((para) =>
+        [...para.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)]
+          .map((m) => decodeXmlEntities(m[1]))
+          .join("")
+      )
+      .filter((line) => line.trim())
+      .join("\n")
+
+  const parts: string[] = []
+
+  for (const path of slidePaths) {
+    const n = slideNumber(path)
+    const slideXml =
+      await zip.file(path)?.async("string")
+
+    const notesXml = await zip
+      .file(`ppt/notesSlides/notesSlide${n}.xml`)
+      ?.async("string")
+
+    const slideText = slideXml ? textOf(slideXml) : ""
+    const notesText = notesXml ? textOf(notesXml) : ""
+
+    if (slideText || notesText) {
+      parts.push(
+        [
+          `Slide ${n}`,
+          slideText,
+          notesText ? `Notes: ${notesText}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      )
+    }
+  }
+
+  return cleanExtractedText(parts.join("\n\n"))
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) =>
+      String.fromCodePoint(parseInt(h, 16))
+    )
+    .replace(/&amp;/g, "&")
 }
 
 /**
@@ -291,6 +576,27 @@ async function extractFromDocx(
 ): Promise<string> {
   const mammoth =
     await import("mammoth")
+
+  /*
+   * Convert to HTML first so tables can be rendered as
+   * "cell | cell | cell" rows. Fall back to raw text.
+   */
+  try {
+    const html =
+      await mammoth.convertToHtml({ buffer })
+
+    const text =
+      htmlToTextWithTables(html.value ?? "")
+
+    if (text.trim()) {
+      return cleanExtractedText(text)
+    }
+  } catch (err) {
+    console.warn(
+      "[extract:docx] HTML conversion failed, using raw text:",
+      (err as Error).message
+    )
+  }
 
   const result =
     await mammoth.extractRawText({
@@ -334,20 +640,31 @@ async function extractFromXlsx(
       continue
     }
 
-    const csv =
-      XLSX.utils.sheet_to_csv(
+    /*
+     * Keep header context on every data row:
+     * "Sheet: X | Product: Y | Rate: Z".
+     */
+    const rows =
+      XLSX.utils.sheet_to_json<unknown[]>(
         sheet,
         {
+          header: 1,
           blankrows: false,
+          defval: "",
+          raw: false,
         }
       )
 
-    if (
-      csv.trim()
-    ) {
-      sheets.push(
-        `Sheet: ${sheetName}\n${csv}`
+    const text =
+      sheetRowsToText(
+        sheetName,
+        rows
       )
+
+    if (
+      text.trim()
+    ) {
+      sheets.push(text)
     }
   }
 
@@ -366,7 +683,9 @@ async function extractFromXlsx(
  */
 async function extractFromImage(
   buffer: Buffer,
-  mimeType: string
+  mimeType: string,
+  /** Shared OCR worker (PDF OCR); a one-off worker is used when omitted. */
+  sharedOcr?: OcrSession
 ): Promise<string> {
   const provider =
     getAIProvider()
@@ -422,38 +741,19 @@ async function extractFromImage(
   /*
    * 2. Tesseract fallback
    */
+  const ocr = sharedOcr ?? new OcrSession()
+
   try {
-    const {
-      createWorker,
-    } = await import(
-      "tesseract.js"
+    const text =
+      cleanExtractedText(
+        await ocr.recognize(buffer)
+      )
+
+    console.log(
+      `[extract:image] Tesseract read ${text.length} chars`
     )
 
-    const worker =
-      await createWorker(
-        "eng"
-      )
-
-    try {
-      const result =
-        await worker.recognize(
-          buffer
-        )
-
-      const text =
-        cleanExtractedText(
-          result.data.text ??
-            ""
-        )
-
-      console.log(
-        `[extract:image] Tesseract read ${text.length} chars`
-      )
-
-      return text
-    } finally {
-      await worker.terminate()
-    }
+    return text
   } catch (err) {
     console.error(
       "[extract:image] Tesseract failed:",
@@ -461,6 +761,9 @@ async function extractFromImage(
     )
 
     return ""
+  } finally {
+    // Only terminate workers we created here; shared ones are owned by the caller.
+    if (!sharedOcr) await ocr.terminate()
   }
 }
 
@@ -596,6 +899,30 @@ export function chunkText(
       ) {
         end = boundary
       }
+
+      /*
+       * Never cut a table row in half: if the cut lands inside a
+       * "a | b | c" line, end the chunk at the start of that line.
+       */
+      const lineStart =
+        clean.lastIndexOf("\n", end - 1) + 1
+
+      const lineEndIdx =
+        clean.indexOf("\n", end)
+
+      const line =
+        clean.slice(
+          lineStart,
+          lineEndIdx === -1 ? clean.length : lineEndIdx
+        )
+
+      if (
+        end > lineStart &&
+        isTableLine(line) &&
+        lineStart > start + Math.floor(size * 0.3)
+      ) {
+        end = lineStart
+      }
     }
 
     const chunk =
@@ -619,10 +946,35 @@ export function chunkText(
       break
     }
 
-    start = Math.max(
+    let nextStart = Math.max(
       0,
       end - overlap
     )
+
+    /*
+     * Start the overlap at the beginning of a table row rather
+     * than in the middle of one.
+     */
+    const overlapLineStart =
+      clean.lastIndexOf("\n", nextStart - 1) + 1
+
+    const overlapLineEnd =
+      clean.indexOf("\n", nextStart)
+
+    if (
+      overlapLineStart > start &&
+      overlapLineStart < end &&
+      isTableLine(
+        clean.slice(
+          overlapLineStart,
+          overlapLineEnd === -1 ? clean.length : overlapLineEnd
+        )
+      )
+    ) {
+      nextStart = overlapLineStart
+    }
+
+    start = nextStart
   }
 
   return chunks

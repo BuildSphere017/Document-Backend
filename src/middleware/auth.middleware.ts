@@ -4,6 +4,13 @@ import { env } from "../config/env.js"
 import { prisma } from "../config/prisma.js"
 import { ApiError } from "../utils/ApiError.js"
 import type { Role } from "@prisma/client"
+import {
+  AUTH_COOKIE,
+  CSRF_HEADER,
+  CSRF_VALUE,
+} from "../utils/authCookie.js"
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
 
 export interface AuthUser {
   id: string
@@ -25,6 +32,8 @@ declare global {
 export interface JwtPayload {
   sub: string
   role: Role
+  /** Token version; must match User.tokenVersion. */
+  tv?: number
 }
 
 export async function authenticate(
@@ -33,13 +42,34 @@ export async function authenticate(
   next: NextFunction
 ) {
   try {
+    /*
+     * Browser sessions: httpOnly cookie.
+     * Scripts / API clients: Authorization: Bearer <token>.
+     */
+    const cookieToken = req.cookies?.[AUTH_COOKIE] as string | undefined
     const header = req.headers.authorization
+    const bearerToken = header?.startsWith("Bearer ")
+      ? header.slice(7)
+      : undefined
 
-    if (!header?.startsWith("Bearer ")) {
+    const token = cookieToken || bearerToken
+
+    if (!token) {
       throw ApiError.unauthorized("Missing access token")
     }
 
-    const token = header.slice(7)
+    /*
+     * CSRF: cookies are sent automatically, so state-changing requests
+     * authenticated by cookie must also carry our custom header, which a
+     * cross-site page cannot add.
+     */
+    if (
+      cookieToken &&
+      !SAFE_METHODS.has(req.method) &&
+      req.get(CSRF_HEADER) !== CSRF_VALUE
+    ) {
+      throw ApiError.forbidden("Missing request verification header")
+    }
 
     const payload = jwt.verify(
       token,
@@ -58,6 +88,8 @@ export async function authenticate(
         fullName: true,
         username: true,
         department: true,
+        tokenVersion: true,
+        dept: { select: { name: true } },
       },
     })
 
@@ -67,7 +99,23 @@ export async function authenticate(
       )
     }
 
-    req.user = user
+    /*
+     * Tokens issued before logout / password change
+     * carry an older version and are rejected.
+     */
+    if ((payload.tv ?? 0) !== user.tokenVersion) {
+      throw ApiError.unauthorized(
+        "Session expired. Please sign in again."
+      )
+    }
+
+    req.user = {
+      id: user.id,
+      role: user.role,
+      fullName: user.fullName,
+      username: user.username,
+      department: user.department ?? user.dept?.name ?? null,
+    }
 
     next()
   } catch (err) {
@@ -81,6 +129,19 @@ export async function authenticate(
       )
     )
   }
+}
+
+/**
+ * Like `authenticate`, but never fails: sets req.user when the request
+ * carries a valid session and continues anonymously otherwise.
+ * Used by logout so an expired session can still clear its cookie.
+ */
+export function optionalAuthenticate(
+  req: Request,
+  res: Response,
+  next: NextFunction
+) {
+  void authenticate(req, res, () => next())
 }
 
 /**
@@ -120,6 +181,9 @@ export function authorize(...roles: Role[]) {
  *
  * This is intentionally separate from `authorize()`
  * because CRM is a department, not a role.
+ *
+ * Department is admin-managed only (users cannot
+ * change it from their own profile).
  */
 export function authorizeDocumentUpload(
   req: Request,

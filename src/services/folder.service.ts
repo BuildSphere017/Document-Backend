@@ -1,5 +1,8 @@
 import { prisma } from "../config/prisma.js"
+import type { Role } from "@prisma/client"
 import { ApiError } from "../utils/ApiError.js"
+import { visibleCategoryIds, visibleDocumentWhere } from "./access.js"
+import { docCardSelect } from "./document.service.js"
 
 export const folderService = {
   async list(parentId?: string | null) {
@@ -30,7 +33,9 @@ export const folderService = {
     }))
   },
 
-  async getById(id: string) {
+  async getById(id: string, user: { id: string; role: Role }) {
+    const allowed = await visibleCategoryIds(user.id, user.role)
+
     const folder = await prisma.folder.findFirst({
       where: {
         id,
@@ -42,9 +47,11 @@ export const folderService = {
           where: { deletedAt: null },
           orderBy: { name: "asc" },
         },
+        // Only documents in categories the user may view, card fields only.
         documents: {
-          where: { deletedAt: null },
+          where: { deletedAt: null, ...visibleDocumentWhere(allowed) },
           orderBy: { createdAt: "desc" },
+          select: docCardSelect,
         },
       },
     })
@@ -53,7 +60,14 @@ export const folderService = {
       throw ApiError.notFound("Folder not found")
     }
 
-    return folder
+    return {
+      ...folder,
+      documents: folder.documents.map((d) => ({
+        ...d,
+        size: Number(d.size),
+        tags: d.tags.map((t) => t.tag.name),
+      })),
+    }
   },
 
   async create(

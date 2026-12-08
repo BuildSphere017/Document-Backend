@@ -11,8 +11,18 @@ import { PrismaClient } from "@prisma/client"
 const prisma = new PrismaClient()
 
 async function main() {
-  const username = process.env.SEED_ADMIN_USERNAME || "rishabhjaini"
-  const password = process.env.SEED_ADMIN_PASSWORD || "Makphalt@2026"
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_PROD_SEED !== "true") {
+    console.error("❌ Refusing to run with NODE_ENV=production. Set ALLOW_PROD_SEED=true to override.")
+    process.exit(1)
+  }
+
+  const username = process.env.SEED_ADMIN_USERNAME
+  const password = process.env.SEED_ADMIN_PASSWORD
+
+  if (!username || !password || password.length < 10 || password === "choose-a-strong-password") {
+    console.error("❌ Set SEED_ADMIN_USERNAME and a strong SEED_ADMIN_PASSWORD (10+ chars) in .env.")
+    process.exit(1)
+  }
 
   const user = await prisma.user.findFirst({ where: { username } })
   if (!user) {
@@ -23,7 +33,8 @@ async function main() {
   const passwordHash = await bcrypt.hash(password, 12)
   await prisma.user.update({
     where: { id: user.id },
-    data: { passwordHash, status: "ACTIVE", deletedAt: null },
+    // Bump tokenVersion so any existing sessions for this account are revoked.
+    data: { passwordHash, status: "ACTIVE", deletedAt: null, tokenVersion: { increment: 1 } },
   })
 
   // Verify it worked
@@ -33,7 +44,6 @@ async function main() {
   console.log("────────────────────────────────────────")
   console.log(ok ? "✅ SUCCESS — admin password reset" : "❌ Something went wrong")
   console.log(`   Username: ${username}`)
-  console.log(`   Password: ${password}`)
   console.log(`   Status:   ${updated!.status}`)
   console.log("────────────────────────────────────────")
   await prisma.$disconnect()

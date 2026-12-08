@@ -19,8 +19,14 @@ export function resolveFileType(mimeType: string): FileType {
   return "OTHER"
 }
 
+/**
+ * Legacy binary PowerPoint (.ppt) can't be text-extracted, so it is
+ * rejected on upload with a helpful message instead.
+ */
+export const LEGACY_PPT_MIME = "application/vnd.ms-powerpoint"
+
 export const ALLOWED_MIME_TYPES = [
-  ...Object.keys(MAP),
+  ...Object.keys(MAP).filter((m) => m !== LEGACY_PPT_MIME),
   "image/png", "image/jpeg", "image/webp", "image/gif",
   "video/mp4", "video/quicktime", "video/webm",
 ]

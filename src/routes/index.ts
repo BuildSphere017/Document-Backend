@@ -24,6 +24,8 @@ import activityRoutes from "./activity.routes.js"
 
 import departmentRoutes from "./department.routes.js"
 
+import shareRoutes from "./share.routes.js"
+
 const router = Router()
 
 router.get("/health", (_req, res) =>
@@ -53,5 +55,8 @@ router.use("/settings", settingsRoutes)
 router.use("/activity", activityRoutes)
 
 router.use("/departments", departmentRoutes)
+
+// Public (no login): redeem share links.
+router.use("/share", shareRoutes)
 
 export default router

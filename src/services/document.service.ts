@@ -6,32 +6,78 @@ import { storage } from "../storage/supabase.storage.js"
 import { ApiError } from "../utils/ApiError.js"
 import { resolveFileType } from "../utils/fileType.js"
 import { activityService } from "./activity.service.js"
-import { processDocument } from "../ai/pipeline.js"
-import type { Role } from "@prisma/client"
+import { shareLinkFor } from "./share.service.js"
+import { enqueueDocumentProcessing } from "../ai/pipeline.js"
+import type { Prisma, Role } from "@prisma/client"
+import {
+  visibleCategoryIds,
+  visibleDocumentWhere,
+  canViewCategory,
+} from "./access.js"
 import type {
   UploadDocumentInput,
   ListDocumentsInput,
 } from "../validation/document.validation.js"
 
-const docInclude = {
+/**
+ * Fields returned to the client for a document card / list row.
+ * Deliberately excludes extractedText, summary, storagePath and checksum,
+ * which are large or internal and never shown in the UI.
+ */
+export const docCardSelect = {
+  id: true,
+  title: true,
+  description: true,
+  keyword: true,
+  fileName: true,
+  mimeType: true,
+  fileType: true,
+  size: true,
+  thumbnailUrl: true,
+  status: true,
+  version: true,
+  viewCount: true,
+  downloadCount: true,
+  isPinned: true,
+  fields: true,
+  docKind: true,
+  partyName: true,
+  referenceNumber: true,
+  documentDate: true,
+  amount: true,
+  currency: true,
+  categoryId: true,
+  folderId: true,
+  uploadedById: true,
+  createdAt: true,
+  updatedAt: true,
   category: true,
   uploadedBy: { select: { id: true, fullName: true } },
-  tags: { include: { tag: true } },
+  tags: { select: { tag: true } },
 } as const
 
-/** Categories a SALES user is allowed to see. ADMIN/MANAGER see all. */
-async function visibleCategoryIds(
-  userId: string,
-  role: Role,
-): Promise<string[] | null> {
-  if (role === "ADMIN" || role === "MANAGER") return null
+/** Throw if a referenced category / folder does not exist (before storing files). */
+async function assertTargetsExist(input: {
+  categoryId?: string
+  folderId?: string
+}) {
+  const [category, folder] = await Promise.all([
+    input.categoryId
+      ? prisma.category.findFirst({
+          where: { id: input.categoryId, deletedAt: null },
+          select: { id: true },
+        })
+      : Promise.resolve(true),
+    input.folderId
+      ? prisma.folder.findFirst({
+          where: { id: input.folderId, deletedAt: null },
+          select: { id: true },
+        })
+      : Promise.resolve(true),
+  ])
 
-  const perms = await prisma.permission.findMany({
-    where: { userId, canView: true },
-    select: { categoryId: true },
-  })
-
-  return perms.map((p) => p.categoryId)
+  if (!category) throw ApiError.badRequest("Selected category does not exist")
+  if (!folder) throw ApiError.badRequest("Selected folder does not exist")
 }
 
 function shapeDoc(d: any) {
@@ -39,24 +85,46 @@ function shapeDoc(d: any) {
     ...d,
     size: Number(d.size),
     tags: d.tags?.map((t: any) => t.tag.name) ?? [],
+    // DATE column → plain "YYYY-MM-DD" (no timezone shift in the UI).
+    documentDate:
+      d.documentDate instanceof Date
+        ? d.documentDate.toISOString().slice(0, 10)
+        : (d.documentDate ?? null),
   }
 }
 
 /**
  * Finds the most recent active document whose file name matches the
- * uploaded file (case-insensitive). This is the identity used for
- * automatic version replacement: re-uploading a file with the same
- * name updates the existing document in place instead of creating a
- * new one.
+ * uploaded file (case-insensitive), limited to documents the uploader
+ * can see. This is the identity used for automatic version replacement:
+ * re-uploading a file with the same name updates the existing document
+ * in place instead of creating a new one. Documents the uploader cannot
+ * see are never overwritten.
  */
-function findByFileName(fileName: string) {
+function findByFileName(fileName: string, allowed: string[] | null) {
   return prisma.document.findFirst({
     where: {
       deletedAt: null,
       fileName: { equals: fileName, mode: "insensitive" },
+      ...visibleDocumentWhere(allowed),
     },
     orderBy: { createdAt: "desc" },
   })
+}
+
+/** Same bytes already stored? Returns the match and whether the uploader may see it. */
+async function findDuplicateByChecksum(
+  checksum: string,
+  allowed: string[] | null,
+) {
+  const dup = await prisma.document.findFirst({
+    where: { checksum, deletedAt: null },
+    select: { id: true, title: true, categoryId: true },
+  })
+
+  if (!dup) return null
+
+  return { ...dup, visible: canViewCategory(allowed, dup.categoryId) }
 }
 
 /**
@@ -113,7 +181,7 @@ async function createNewVersion(
         version: { increment: 1 },
         status: "PROCESSING",
       },
-      include: docInclude,
+      select: docCardSelect,
     }),
   ])
 
@@ -147,9 +215,59 @@ async function createNewVersion(
     .catch(() => {})
 
   // Re-extract, re-chunk and re-embed the new content for AI search.
-  void processDocument(existing.id)
+  enqueueDocumentProcessing(existing.id)
 
   return shapeDoc(updated)
+}
+
+/**
+ * Sort order for the documents list. Ties fall back to newest first,
+ * then id, so pagination stays stable.
+ */
+function buildListOrderBy(
+  sortBy: ListDocumentsInput["sortBy"],
+  sortDir: ListDocumentsInput["sortDir"],
+): Prisma.DocumentOrderByWithRelationInput[] {
+  const dir: Prisma.SortOrder =
+    sortDir ??
+    (sortBy === "createdAt" ||
+    sortBy === "size" ||
+    sortBy === "documentDate" ||
+    sortBy === "amount"
+      ? "desc"
+      : "asc")
+
+  const tail: Prisma.DocumentOrderByWithRelationInput[] = [
+    { createdAt: "desc" },
+    { id: "asc" },
+  ]
+
+  switch (sortBy) {
+    case "title":
+      return [{ title: dir }, ...tail]
+    case "size":
+      return [{ size: dir }, ...tail]
+    case "fileType":
+      return [{ fileType: dir }, ...tail]
+    case "status":
+      return [{ status: dir }, ...tail]
+    case "category":
+      return [{ category: { name: dir } }, ...tail]
+    case "folder":
+      return [{ folder: { name: dir } }, ...tail]
+    case "uploadedBy":
+      return [{ uploadedBy: { fullName: dir } }, ...tail]
+    case "documentDate":
+      return [{ documentDate: { sort: dir, nulls: "last" } }, ...tail]
+    case "amount":
+      return [{ amount: { sort: dir, nulls: "last" } }, ...tail]
+    case "partyName":
+      return [{ partyName: { sort: dir, nulls: "last" } }, ...tail]
+    case "createdAt":
+      return [{ createdAt: dir }, { id: "asc" }]
+    default:
+      return tail
+  }
 }
 
 export const documentService = {
@@ -166,21 +284,68 @@ export const documentService = {
       pageSize,
       tagId,
       pinned,
-    } = params as any
+      fileType,
+      status,
+      sortBy,
+      sortDir,
+      docKind,
+      party,
+      referenceNumber,
+      dateFrom,
+      dateTo,
+      amountMin,
+      amountMax,
+    } = params
 
     const allowed = await visibleCategoryIds(userId, role)
 
     const where: any = { deletedAt: null }
 
-    if (allowed !== null) {
-      where.categoryId = {
-        in: allowed.length ? allowed : ["__none__"],
+    // Restrict to visible categories. A requested categoryId narrows the
+    // result further but can never widen it past what the user may see.
+    if (categoryId) {
+      where.categoryId = canViewCategory(allowed, categoryId)
+        ? categoryId
+        : { in: [] }
+    } else if (allowed !== null) {
+      where.categoryId = { in: allowed }
+    }
+
+    if (folderId) where.folderId = folderId
+
+    if (pinned) where.isPinned = true
+
+    if (fileType) where.fileType = fileType
+
+    if (status) where.status = status
+
+    // Structured key-field filters (permission filter above still applies).
+    if (docKind) where.docKind = docKind
+
+    if (party) {
+      where.partyName = { contains: party, mode: "insensitive" }
+    }
+
+    if (referenceNumber) {
+      where.referenceNumber = {
+        contains: referenceNumber,
+        mode: "insensitive",
       }
     }
 
-    if (categoryId) where.categoryId = categoryId
+    if (dateFrom || dateTo) {
+      where.documentDate = {
+        ...(dateFrom ? { gte: new Date(`${dateFrom}T00:00:00Z`) } : {}),
+        ...(dateTo ? { lte: new Date(`${dateTo}T00:00:00Z`) } : {}),
+      }
+    }
 
-    if (folderId) where.folderId = folderId
+    if (amountMin !== undefined || amountMax !== undefined) {
+      where.amount = {
+        ...(amountMin !== undefined ? { gte: amountMin } : {}),
+        ...(amountMax !== undefined ? { lte: amountMax } : {}),
+      }
+    }
 
     if (tagId) {
       where.tags = {
@@ -214,6 +379,8 @@ if (q?.trim()) {
       { fileName: { contains: needle, mode: "insensitive" as const } },
       { keyword: { contains: needle, mode: "insensitive" as const } },
       { description: { contains: needle, mode: "insensitive" as const } },
+      { partyName: { contains: needle, mode: "insensitive" as const } },
+      { referenceNumber: { contains: needle, mode: "insensitive" as const } },
     ],
   })
 
@@ -237,8 +404,8 @@ if (q?.trim()) {
     const [items, total] = await Promise.all([
       prisma.document.findMany({
         where,
-        include: docInclude,
-        orderBy: { createdAt: "desc" },
+        select: docCardSelect,
+        orderBy: buildListOrderBy(sortBy, sortDir),
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
@@ -257,13 +424,18 @@ if (q?.trim()) {
   async upload(
     file: Express.Multer.File,
     input: UploadDocumentInput,
-    actor: { id: string; fullName: string },
+    actor: { id: string; fullName: string; role: Role },
   ) {
     if (!storage.enabled) {
       throw ApiError.internal(
         "Supabase Storage is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
       )
     }
+
+    // Validate references before anything is written to storage.
+    await assertTargetsExist(input)
+
+    const allowed = await visibleCategoryIds(actor.id, actor.role)
 
     const checksum = crypto
       .createHash("sha256")
@@ -274,7 +446,7 @@ if (q?.trim()) {
     // name already exists, update it in place (keeping its folder and
     // category) and archive the old file as version history — unless the
     // bytes are identical, in which case there is nothing to update.
-    const existingByName = await findByFileName(file.originalname)
+    const existingByName = await findByFileName(file.originalname, allowed)
 
     if (existingByName) {
       if (existingByName.checksum === checksum) {
@@ -296,22 +468,16 @@ if (q?.trim()) {
 
     // No name match — guard against the same bytes uploaded under a
     // different name (a true duplicate).
-    const duplicate = await prisma.document.findFirst({
-      where: {
-        checksum,
-        deletedAt: null,
-      },
-      select: {
-        id: true,
-        title: true,
-      },
-    })
+    const duplicate = await findDuplicateByChecksum(checksum, allowed)
 
     if (duplicate) {
-      throw ApiError.conflict(
-        `This file is already in the library as "${duplicate.title}"`,
-        { documentId: duplicate.id },
-      )
+      // Only reveal which document it is when the uploader may see it.
+      throw duplicate.visible
+        ? ApiError.conflict(
+            `This file is already in the library as "${duplicate.title}"`,
+            { documentId: duplicate.id },
+          )
+        : ApiError.conflict("This exact file already exists in the library.")
     }
 
     const fileType = resolveFileType(file.mimetype)
@@ -343,7 +509,7 @@ if (q?.trim()) {
         folderId: input.folderId,
         uploadedById: actor.id,
       },
-      include: docInclude,
+      select: docCardSelect,
     })
 
     await prisma.user.update({
@@ -376,7 +542,7 @@ if (q?.trim()) {
       })
       .catch(() => {})
 
-    void processDocument(doc.id)
+    enqueueDocumentProcessing(doc.id)
 
     return shapeDoc(doc)
   },
@@ -388,11 +554,18 @@ if (q?.trim()) {
       categoryId?: string
       folderId?: string
     },
-    actor: { id: string; fullName: string },
+    actor: { id: string; fullName: string; role: Role },
   ) {
     if (!storage.enabled) {
       throw ApiError.internal("Supabase Storage is not configured.")
     }
+
+    const categoryId = input.categoryId || undefined
+    const folderId = input.folderId || undefined
+
+    await assertTargetsExist({ categoryId, folderId })
+
+    const allowed = await visibleCategoryIds(actor.id, actor.role)
 
     const results: {
       fileName: string
@@ -410,7 +583,7 @@ if (q?.trim()) {
 
         // Same file name → replace in place as a new version (unless the
         // bytes are unchanged). Keeps the document in its existing folder.
-        const existingByName = await findByFileName(file.originalname)
+        const existingByName = await findByFileName(file.originalname, allowed)
 
         if (existingByName) {
           if (existingByName.checksum === checksum) {
@@ -437,13 +610,7 @@ if (q?.trim()) {
           continue
         }
 
-        const duplicate = await prisma.document.findFirst({
-          where: {
-            checksum,
-            deletedAt: null,
-          },
-          select: { id: true },
-        })
+        const duplicate = await findDuplicateByChecksum(checksum, allowed)
 
         if (duplicate) {
           results.push({
@@ -478,8 +645,8 @@ if (q?.trim()) {
             size: BigInt(file.size),
             checksum,
             status: "PROCESSING",
-            categoryId: input.categoryId,
-            folderId: input.folderId,
+            categoryId,
+            folderId,
             uploadedById: actor.id,
           },
         })
@@ -502,7 +669,7 @@ if (q?.trim()) {
           targetTitle: doc.title,
         })
 
-        void processDocument(doc.id)
+        enqueueDocumentProcessing(doc.id)
 
         results.push({
           fileName: file.originalname,
@@ -718,7 +885,13 @@ if (q?.trim()) {
         id,
         deletedAt: null,
       },
-      include: docInclude,
+      select: {
+        id: true,
+        title: true,
+        fileName: true,
+        storagePath: true,
+        categoryId: true,
+      },
     })
 
     if (!doc) {
@@ -727,11 +900,7 @@ if (q?.trim()) {
 
     const allowed = await visibleCategoryIds(userId, role)
 
-    if (
-      allowed !== null &&
-      doc.categoryId &&
-      !allowed.includes(doc.categoryId)
-    ) {
+    if (!canViewCategory(allowed, doc.categoryId)) {
       throw ApiError.forbidden(
         "You don't have access to this document",
       )
@@ -839,11 +1008,7 @@ if (q?.trim()) {
     // A user may only share a document they are allowed to view.
     const allowed = await visibleCategoryIds(actor.id, actor.role)
 
-    if (
-      allowed !== null &&
-      doc.categoryId &&
-      !allowed.includes(doc.categoryId)
-    ) {
+    if (!canViewCategory(allowed, doc.categoryId)) {
       throw ApiError.forbidden(
         "You don't have access to this document",
       )
@@ -863,6 +1028,8 @@ if (q?.trim()) {
       data: {
         documentId: id,
         createdById: actor.id,
+        // Unguessable 256-bit token (cuid is not cryptographically random).
+        token: crypto.randomBytes(32).toString("base64url"),
         passwordHash,
         expiresAt,
         maxViews: input.maxViews,
@@ -892,7 +1059,7 @@ if (q?.trim()) {
 
     return {
       token: share.token,
-      url: `/share/${share.token}`,
+      url: shareLinkFor(share.token),
       expiresAt: share.expiresAt,
       passwordProtected: Boolean(passwordHash),
     }
@@ -911,22 +1078,14 @@ if (q?.trim()) {
       throw ApiError.notFound("Document not found")
     }
 
-    const current =
-      await prisma.$queryRawUnsafe<{ isPinned: boolean }[]>(
-        `SELECT "isPinned" FROM "Document" WHERE id = $1`,
-        id,
-      )
-
-    const newVal = !(current[0]?.isPinned ?? false)
-
-    await prisma.$executeRawUnsafe(
-      `UPDATE "Document" SET "isPinned" = $1 WHERE id = $2`,
-      newVal,
-      id,
-    )
+    const updated = await prisma.document.update({
+      where: { id },
+      data: { isPinned: !doc.isPinned },
+      select: { isPinned: true },
+    })
 
     return {
-      isPinned: newVal,
+      isPinned: updated.isPinned,
     }
   },
 
@@ -953,7 +1112,7 @@ if (q?.trim()) {
       },
     })
 
-    void processDocument(id)
+    enqueueDocumentProcessing(id)
 
     await prisma.notification
       .create({
@@ -997,11 +1156,7 @@ if (q?.trim()) {
 
     const allowed = await visibleCategoryIds(userId, role)
 
-    if (
-      allowed !== null &&
-      doc.categoryId &&
-      !allowed.includes(doc.categoryId)
-    ) {
+    if (!canViewCategory(allowed, doc.categoryId)) {
       throw ApiError.forbidden("You don't have access to this document")
     }
 
@@ -1064,11 +1219,7 @@ if (q?.trim()) {
 
     const allowed = await visibleCategoryIds(userId, role)
 
-    if (
-      allowed !== null &&
-      doc.categoryId &&
-      !allowed.includes(doc.categoryId)
-    ) {
+    if (!canViewCategory(allowed, doc.categoryId)) {
       throw ApiError.forbidden("You don't have access to this document")
     }
 
@@ -1163,7 +1314,7 @@ if (q?.trim()) {
           version: { increment: 1 },
           status: "PROCESSING",
         },
-        include: docInclude,
+        select: docCardSelect,
       }),
     ])
 
@@ -1189,7 +1340,7 @@ if (q?.trim()) {
       })
       .catch(() => {})
 
-    void processDocument(doc.id)
+    enqueueDocumentProcessing(doc.id)
 
     return shapeDoc(updated)
   },

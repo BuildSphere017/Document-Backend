@@ -9,6 +9,19 @@ export const globalLimiter = rateLimit({
   message: { message: "Too many requests, please try again later." },
 })
 
+/**
+ * Per-user limiter for AI endpoints (each call costs money).
+ * Must run after `authenticate` so req.user is set.
+ */
+export const aiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `user:${req.user?.id ?? req.ip}`,
+  message: { message: "Too many AI requests. Please wait a minute and try again." },
+})
+
 /** Strict limiter for auth endpoints — mitigates brute-force. */
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,

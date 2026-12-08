@@ -1,6 +1,7 @@
 import { prisma } from "../config/prisma.js"
 import { env } from "../config/env.js"
 import type { Role } from "@prisma/client"
+import { visibleCategoryIds, visibleDocumentWhere } from "./access.js"
 
 const CATEGORY_PALETTE = ["#2563EB", "#F97316", "#10B981", "#8B5CF6", "#0EA5E9", "#EF4444", "#EAB308"]
 
@@ -20,14 +21,7 @@ const timed = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
 }
 
 async function visibleCategoryFilter(userId: string, role: Role) {
-  if (role === "ADMIN" || role === "MANAGER") return {}
-
-  const perms = await prisma.permission.findMany({
-    where: { userId, canView: true },
-    select: { categoryId: true },
-  })
-
-  return { categoryId: { in: perms.map((p) => p.categoryId) } }
+  return visibleDocumentWhere(await visibleCategoryIds(userId, role))
 }
 
 export const dashboardService = {

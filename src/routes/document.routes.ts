@@ -7,11 +7,14 @@ import {
   authorizeDocumentUpload,
 } from "../middleware/auth.middleware.js"
 import { validate } from "../middleware/validate.middleware.js"
-import { upload } from "../middleware/upload.middleware.js"
+import { upload, bulkUpload } from "../middleware/upload.middleware.js"
+import { env } from "../config/env.js"
 import {
   uploadDocumentSchema,
   listDocumentsSchema,
   createShareSchema,
+  bulkUploadSchema,
+  setTagsSchema,
 } from "../validation/document.validation.js"
 import { asyncHandler } from "../utils/asyncHandler.js"
 
@@ -76,7 +79,8 @@ router.post(
 router.post(
   "/bulk",
   authorizeDocumentUpload,
-  upload.array("files", 20),
+  bulkUpload.array("files", env.bulkUploadMaxFiles),
+  validate(bulkUploadSchema),
   asyncHandler(documentController.bulkUpload),
 )
 
@@ -110,8 +114,11 @@ router.get(
   asyncHandler(documentController.listTags),
 )
 
+// ADMIN only (matches the UI); body is validated.
 router.put(
   "/:id/tags",
+  authorize("ADMIN"),
+  validate(setTagsSchema),
   asyncHandler(documentController.setTags),
 )
 

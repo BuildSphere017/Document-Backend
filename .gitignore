@@ -6,3 +6,6 @@ uploads/*
 !uploads/.gitkeep
 *.log
 .DS_Store
+
+# AI eval run outputs
+scripts/eval/results/

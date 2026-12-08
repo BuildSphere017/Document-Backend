@@ -1,57 +1,72 @@
+import type { Role } from "@prisma/client"
 import { prisma } from "../config/prisma.js"
+import {
+  getViewableDocument,
+  visibleCategoryIds,
+  visibleDocumentWhere,
+} from "./access.js"
 
 export const tagService = {
-  /** List all tags (with document count). */
-  async listAll() {
+  /**
+   * List tags with the number of documents the caller can see.
+   * Restricted users only get tags used on documents they can view,
+   * so tag names/counts from hidden categories don't leak.
+   */
+  async listAll(user: { id: string; role: Role }) {
+    const allowed = await visibleCategoryIds(user.id, user.role)
+
+    const visibleDocTag = {
+      document: { deletedAt: null, ...visibleDocumentWhere(allowed) },
+    }
+
     const tags = await prisma.tag.findMany({
-      include: { _count: { select: { documents: true } } },
+      where:
+        allowed === null ? undefined : { documents: { some: visibleDocTag } },
+      include: {
+        _count: { select: { documents: { where: visibleDocTag } } },
+      },
       orderBy: { name: "asc" },
     })
+
     return tags.map((t) => ({ id: t.id, name: t.name, count: t._count.documents }))
   },
 
   /** Set tags for a document — replaces existing tags. */
-  async setForDocument(documentId: string, tagNames: string[]) {
-    // Upsert all tags
-    const tags = await Promise.all(
-      tagNames.map((name) =>
-        prisma.tag.upsert({
-          where: { name: name.trim().toLowerCase() },
-          create: { name: name.trim().toLowerCase() },
-          update: {},
-        })
+  async setForDocument(
+    documentId: string,
+    tagNames: string[],
+    user: { id: string; role: Role },
+  ) {
+    // Document must exist and be visible to the caller.
+    await getViewableDocument(documentId, user)
+
+    const names = [
+      ...new Set(
+        tagNames.map((name) => name.trim().toLowerCase()).filter(Boolean),
+      ),
+    ]
+
+    return prisma.$transaction(async (tx) => {
+      const tags = await Promise.all(
+        names.map((name) =>
+          tx.tag.upsert({
+            where: { name },
+            create: { name },
+            update: {},
+          }),
+        ),
       )
-    )
-    // Replace document tags
-    await prisma.documentTag.deleteMany({ where: { documentId } })
-    if (tags.length) {
-      await prisma.documentTag.createMany({
-        data: tags.map((t) => ({ documentId, tagId: t.id })),
-        skipDuplicates: true,
-      })
-    }
-    return tags.map((t) => t.name)
-  },
 
-  /** Add a single tag to a document. */
-  async addToDocument(documentId: string, tagName: string) {
-    const tag = await prisma.tag.upsert({
-      where: { name: tagName.trim().toLowerCase() },
-      create: { name: tagName.trim().toLowerCase() },
-      update: {},
-    })
-    await prisma.documentTag.upsert({
-      where: { documentId_tagId: { documentId, tagId: tag.id } },
-      create: { documentId, tagId: tag.id },
-      update: {},
-    })
-    return tag.name
-  },
+      await tx.documentTag.deleteMany({ where: { documentId } })
 
-  /** Remove a tag from a document. */
-  async removeFromDocument(documentId: string, tagName: string) {
-    const tag = await prisma.tag.findUnique({ where: { name: tagName.trim().toLowerCase() } })
-    if (!tag) return
-    await prisma.documentTag.deleteMany({ where: { documentId, tagId: tag.id } })
+      if (tags.length) {
+        await tx.documentTag.createMany({
+          data: tags.map((t) => ({ documentId, tagId: t.id })),
+          skipDuplicates: true,
+        })
+      }
+
+      return tags.map((t) => t.name)
+    })
   },
 }

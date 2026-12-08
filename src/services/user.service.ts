@@ -130,7 +130,11 @@ export const userService = {
 
     return prisma.user.update({
       where: { id },
-      data: { status },
+      data: {
+        status,
+        // Disabling also kills any active sessions.
+        ...(status === "DISABLED" ? { tokenVersion: { increment: 1 } } : {}),
+      },
       select: userSelect,
     })
   },
@@ -151,7 +155,7 @@ export const userService = {
 
     await prisma.user.update({
       where: { id },
-      data: { passwordHash },
+      data: { passwordHash, tokenVersion: { increment: 1 } },
     })
 
     return { success: true }

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "notes": "expectDocs are case-insensitive substrings of a result's title or fileName; a question passes when any of them matches. Grounded on the live library (330 READY documents, 2026-12-08). keywords are only checked with --answers. Items with expectDocs: [] are not scored for retrieval.",
+  "questions": [
+    { "id": "tds-bitupoxy-drying", "type": "spec", "lang": "en", "question": "What is the drying time of MAK BITUPOXY?", "expectDocs": ["MAK_BITUPOXY_TDS"], "keywords": ["dry"] },
+    { "id": "tds-epocoat-potlife", "type": "spec", "lang": "en", "question": "pot life of epocoat cr 1100", "expectDocs": ["MAK_EPOCOAT_CR_1100_TDS"], "keywords": ["pot life"] },
+    { "id": "tds-polykote-coverage", "type": "spec", "lang": "en", "question": "What is the coverage of MAK POLYKOTE?", "expectDocs": ["MAK_POLYKOTE_TDS", "MAK_POLYKOTE_FG_TDS", "MAK POLYKOTE"], "keywords": ["coverage"] },
+    { "id": "tds-cure-rwb-shelf", "type": "spec", "lang": "en", "question": "shelf life of MAK CURE RWB", "expectDocs": ["MAK_CURE_RWB_TDS"], "keywords": ["shelf"] },
+    { "id": "tds-epoprime-mix", "type": "spec", "lang": "en", "question": "What is the mixing ratio of Epoprime 2K?", "expectDocs": ["MAK_Epoprime_2K_TDS"], "keywords": ["mix"] },
+    { "id": "tds-acryseal-use", "type": "spec", "lang": "en", "question": "What is MAK ACRYSEAL used for?", "expectDocs": ["MAK_ACRYSEAL_TDS"] },
+    { "id": "tds-mastic-em50-em100", "type": "spec", "lang": "en", "question": "Difference between MAK MASTIC EM50 and EM100", "expectDocs": ["MAK_MASTIC_EM50_TDS", "MAK_MASTIC_EM100_TDS"] },
+    { "id": "tds-pu-primer-temp", "type": "spec", "lang": "en", "question": "application temperature for MAK PU PRIMER", "expectDocs": ["MAK_PU_PRIMER_TDS", "MAK PU PRIMER", "MAK_PU_PRIMER_SBB_TDS"] },
+    { "id": "tds-premix-pothole", "type": "spec", "lang": "en", "question": "How do I apply MAK PREMIX to repair potholes?", "expectDocs": ["MAK_PREMIX", "MAK PREMIX", "Instant Road Repair"] },
+    { "id": "tds-primer-ultra-density", "type": "spec", "lang": "en", "question": "density of MAK PRIMER ULTRA", "expectDocs": ["MAK_PRIMER_ULTRA_TDS"] },
+    { "id": "tds-premix-superior-pack", "type": "spec", "lang": "en", "question": "MAK PREMIX SUPERIOR packing size", "expectDocs": ["MAK_PREMIX_SUPERIOR_TDS"] },
+    { "id": "tds-pu-primer-sbb-solids", "type": "spec", "lang": "en", "question": "solid content of PU primer SBB", "expectDocs": ["MAK_PU_PRIMER_SBB_TDS"] },
+    { "id": "tds-polykote-fg-thickness", "type": "spec", "lang": "en", "question": "thickness of polykote FG", "expectDocs": ["MAK_POLYKOTE_FG_TDS"] },
+    { "id": "test-bitumin-primer", "type": "fetch", "lang": "en", "question": "MAK BITUMIN PRIMER test report", "expectDocs": ["MAK BITUMIN PRIMER"] },
+    { "id": "test-black-japan", "type": "fetch", "lang": "en", "question": "Black Japan paint test report", "expectDocs": ["BLACK JAPAN PAINT"] },
+    { "id": "test-polykote-tape", "type": "spec", "lang": "en", "question": "properties of polykote 4mm wrapping tape", "expectDocs": ["MAK POLYKOTE 4MM Wrapping Tape"] },
+
+    { "id": "po-lt", "type": "fetch", "lang": "en", "question": "Show me the Larsen & Toubro PO", "expectDocs": ["LARSEN & TOUBRO"] },
+    { "id": "po-shapoorji-number", "type": "fetch", "lang": "en", "question": "Shapoorji Pallonji purchase order 4200766834", "expectDocs": ["4200766834"] },
+    { "id": "po-bansal-bill", "type": "fetch", "lang": "en", "question": "BANSAL PIPE STORE bill", "expectDocs": ["BANSAL PIPE STORE", "bill no-669"] },
+    { "id": "po-alankar", "type": "fetch", "lang": "en", "question": "ALANKAR REAL ESTATES purchase order", "expectDocs": ["ALANKAR REAL ESTATES"] },
+    { "id": "po-transrail-number", "type": "fetch", "lang": "en", "question": "Transrail Lighting PO 2120008394", "expectDocs": ["PO-2120008394"] },
+    { "id": "po-suncity-premix", "type": "fetch", "lang": "en", "question": "Suncity Facilities Management PO for Mak Premix", "expectDocs": ["Suncity Facilities"] },
+    { "id": "po-zm-hdpe", "type": "fetch", "lang": "en", "question": "ZM Enterprises HDPE membrane purchase order", "expectDocs": ["ZM Enterprises"] },
+    { "id": "po-black-japan", "type": "fetch", "lang": "en", "question": "Black Japan PO", "expectDocs": ["Black Japan PO"] },
+
+    { "id": "appr-hpgcl", "type": "fetch", "lang": "en", "question": "Makpolykote approval in HPGCL", "expectDocs": ["Makpolykote approval in HPGCL", "Memo no. 692"] },
+    { "id": "appr-powergrid", "type": "fetch", "lang": "en", "question": "POWERGRID approval for bituminous paint", "expectDocs": ["POWERGRID Approval"] },
+    { "id": "appr-ntpc-kudgi", "type": "fetch", "lang": "en", "question": "NTPC Kudgi list of approved makes", "expectDocs": ["NTPC Kudgi"] },
+    { "id": "appr-mes", "type": "fetch", "lang": "en", "question": "MES approval 2026", "expectDocs": ["MES Approoval 2026", "MES Product Approval", "Jalandhar MES"] },
+    { "id": "appr-aai", "type": "fetch", "lang": "en", "question": "Airports Authority of India approval", "expectDocs": ["Airports Authority of India"] },
+    { "id": "appr-dvc", "type": "fetch", "lang": "en", "question": "DVC Raghunathpur approval", "expectDocs": ["DVC Raghunathpur"] },
+    { "id": "appr-mahagenco", "type": "fetch", "lang": "en", "question": "Maharashtra State Power Generation approval letter", "expectDocs": ["MAHARASHTRA STATE POWER"] },
+    { "id": "cert-rohs", "type": "fetch", "lang": "en", "question": "ROHS certificate", "expectDocs": ["ROHS"] },
+    { "id": "cert-mca", "type": "fetch", "lang": "en", "question": "MCA company master data", "expectDocs": ["Ministry Of Corporate Affairs"] },
+
+    { "id": "bro-selection-guide", "type": "fetch", "lang": "en", "question": "product selection guide", "expectDocs": ["PRODUCT SELECTION GUIDE"] },
+    { "id": "bro-infra", "type": "fetch", "lang": "en", "question": "road bridge and highway infrastructure brochure", "expectDocs": ["Road,bridge and highway"] },
+    { "id": "bro-admixture", "type": "fetch", "lang": "en", "question": "admixture brochure", "expectDocs": ["Brochure Admixture"] },
+
+    { "id": "typo-bitupoxi", "type": "typo", "lang": "en", "question": "bitupoxi drying time", "expectDocs": ["MAK_BITUPOXY_TDS"] },
+    { "id": "typo-epokoat", "type": "typo", "lang": "en", "question": "epokoat pot life", "expectDocs": ["MAK_EPOCOAT_CR_1100_TDS"] },
+    { "id": "typo-polykot", "type": "typo", "lang": "en", "question": "polykot coverage", "expectDocs": ["POLYKOTE"] },
+    { "id": "typo-acrylseal", "type": "typo", "lang": "en", "question": "acrylseal tds", "expectDocs": ["MAK_ACRYSEAL_TDS"] },
+    { "id": "typo-larson", "type": "typo", "lang": "en", "question": "larson toubro po", "expectDocs": ["LARSEN & TOUBRO"] },
+
+    { "id": "hing-bitupoxy-drying", "type": "spec", "lang": "hinglish", "question": "bitupoxy ka drying time kitna hai", "expectDocs": ["MAK_BITUPOXY_TDS"], "keywords": ["dry"] },
+    { "id": "hing-lt-po", "type": "fetch", "lang": "hinglish", "question": "L&T ka PO dikhao", "expectDocs": ["LARSEN & TOUBRO"] },
+    { "id": "hing-epocoat-potlife", "type": "spec", "lang": "hinglish", "question": "epocoat ka pot life kya hai", "expectDocs": ["MAK_EPOCOAT_CR_1100_TDS"] },
+    { "id": "hing-bansal-bill", "type": "fetch", "lang": "hinglish", "question": "bansal pipe store ka bill bhejo", "expectDocs": ["BANSAL PIPE STORE", "bill no-669"] },
+    { "id": "hing-hpgcl", "type": "fetch", "lang": "hinglish", "question": "HPGCL approval chahiye", "expectDocs": ["Makpolykote approval in HPGCL", "Memo no. 692"] },
+    { "id": "hing-mastic-apply", "type": "spec", "lang": "hinglish", "question": "mastic em50 kaise lagate hai", "expectDocs": ["MAK_MASTIC_EM50_TDS"] },
+
+    { "id": "hi-bitupoxy-drying", "type": "spec", "lang": "hi", "question": "बिटुपॉक्सी का सूखने का समय क्या है", "expectDocs": ["MAK_BITUPOXY_TDS"] },
+    { "id": "hi-polykote-coverage", "type": "spec", "lang": "hi", "question": "पॉलीकोट की कवरेज कितनी है", "expectDocs": ["POLYKOTE"] },
+    { "id": "hi-primer-shelf", "type": "spec", "lang": "hi", "question": "प्राइमर की शेल्फ लाइफ", "expectDocs": ["MAK_PRIMER", "MAK PRIMER", "MAK_PU_PRIMER", "MAK BITUMIN PRIMER"] },
+
+    {
+      "id": "fu-bitupoxy-potlife", "type": "followup", "lang": "en", "question": "and its pot life?",
+      "history": [
+        { "role": "user", "content": "What is the drying time of MAK BITUPOXY?" },
+        { "role": "assistant", "content": "According to the MAK BITUPOXY technical data sheet, the drying time is given in the TDS [1]." }
+      ],
+      "expectDocs": ["MAK_BITUPOXY_TDS"]
+    },
+    {
+      "id": "fu-epocoat-shelf", "type": "followup", "lang": "hinglish", "question": "iska shelf life kya hai",
+      "history": [
+        { "role": "user", "content": "pot life of epocoat cr 1100" },
+        { "role": "assistant", "content": "MAK EPOCOAT CR 1100 pot life is listed in its TDS [1]." }
+      ],
+      "expectDocs": ["MAK_EPOCOAT_CR_1100_TDS"]
+    },
+    {
+      "id": "fu-shapoorji-po", "type": "followup", "lang": "en", "question": "what about Shapoorji Pallonji?",
+      "history": [
+        { "role": "user", "content": "Show me the Larsen & Toubro PO" },
+        { "role": "assistant", "content": "Here is the LARSEN & TOUBRO LIMITED PO [1]." }
+      ],
+      "expectDocs": ["Shapoorji Pallonji"]
+    },
+
+    { "id": "price-premix", "type": "spec", "lang": "en", "question": "What is the price of MAK PREMIX per bag?", "expectDocs": [], "note": "Not grounded: rates may only appear inside POs (several are in 'Hidden Rate' categories). Check answers manually." }
+  ]
+}

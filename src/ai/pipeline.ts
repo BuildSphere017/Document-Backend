@@ -1,6 +1,11 @@
 import { prisma } from "../config/prisma.js"
 import { getAIProvider } from "./ai.provider.js"
 import { extractText, chunkText } from "./extract.js"
+import {
+  chunkContextPrefix,
+  tryExtractKeyFields,
+  fieldsToColumns,
+} from "./fields.js"
 import { storage } from "../storage/supabase.storage.js"
 import { env } from "../config/env.js"
 import type { FileType } from "@prisma/client"
@@ -48,32 +53,180 @@ const EMBEDDING_BATCH_SIZE = 16
  */
 const MAX_CHUNKS_PER_DOCUMENT = 10000
 
+/** Rows per multi-row INSERT (5 params each, well under Postgres' 65k limit). */
+const INSERT_ROWS_PER_STATEMENT = 200
+
+/** Max documents processed at the same time (OCR + AI is memory/CPU heavy). */
+const PIPELINE_CONCURRENCY = 2
+
+/* ------------------------------------------------------------------ */
+/* In-process job queue                                                */
+/* ------------------------------------------------------------------ */
+
+const queue: string[] = []
+const queued = new Set<string>()
+const running = new Set<string>()
+/** Documents re-requested while running (e.g. new version uploaded mid-run). */
+const rerunRequested = new Set<string>()
+
+/**
+ * Queue a document for background processing.
+ *
+ * - At most PIPELINE_CONCURRENCY documents are processed at once.
+ * - A document is never processed twice concurrently; if it is requested
+ *   again while running, it is re-run once the current run finishes.
+ * - Never throws and never produces an unhandled rejection.
+ */
+export function enqueueDocumentProcessing(documentId: string): void {
+  if (running.has(documentId)) {
+    rerunRequested.add(documentId)
+    return
+  }
+
+  if (queued.has(documentId)) return
+
+  queued.add(documentId)
+  queue.push(documentId)
+  drainQueue()
+}
+
+function drainQueue(): void {
+  while (running.size < PIPELINE_CONCURRENCY && queue.length > 0) {
+    const documentId = queue.shift()!
+    queued.delete(documentId)
+    running.add(documentId)
+
+    processDocument(documentId)
+      .catch((err) => {
+        console.error(
+          `[pipeline] unexpected failure for ${documentId}:`,
+          (err as Error)?.message ?? err
+        )
+      })
+      .finally(() => {
+        running.delete(documentId)
+
+        if (rerunRequested.delete(documentId)) {
+          enqueueDocumentProcessing(documentId)
+        }
+
+        drainQueue()
+      })
+  }
+}
+
+/**
+ * On startup, re-queue documents left in PROCESSING by a previous
+ * process (restart / deploy / crash). Jobs live in memory only, so
+ * anything still PROCESSING at boot will never finish otherwise.
+ */
+export async function recoverStuckDocuments(): Promise<void> {
+  try {
+    const stuck = await prisma.document.findMany({
+      where: { status: "PROCESSING", deletedAt: null },
+      select: { id: true },
+      orderBy: { updatedAt: "asc" },
+    })
+
+    if (stuck.length) {
+      console.log(
+        `[pipeline] re-queuing ${stuck.length} document(s) left in PROCESSING`
+      )
+    }
+
+    for (const { id } of stuck) enqueueDocumentProcessing(id)
+  } catch (err) {
+    console.error(
+      "[pipeline] could not recover stuck documents:",
+      (err as Error).message
+    )
+  }
+}
+
+/**
+ * Mark a document FAILED. Never throws.
+ */
+async function markFailed(documentId: string): Promise<void> {
+  await prisma.document
+    .update({
+      where: { id: documentId },
+      data: { status: "FAILED" },
+    })
+    .catch(() => {})
+}
+
+/**
+ * Replace all chunks of a document atomically: old chunks are removed
+ * and new ones inserted in one transaction, so search never sees a
+ * half-indexed document.
+ */
+async function replaceChunks(
+  documentId: string,
+  rows: { chunkIndex: number; content: string; embedding: number[] }[]
+): Promise<void> {
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`
+        DELETE FROM "DocumentChunk"
+        WHERE "documentId" = ${documentId}
+      `
+
+      for (let i = 0; i < rows.length; i += INSERT_ROWS_PER_STATEMENT) {
+        const slice = rows.slice(i, i + INSERT_ROWS_PER_STATEMENT)
+        const params: unknown[] = []
+
+        const values = slice
+          .map((row) => {
+            const p = params.length
+            params.push(
+              `chk_${documentId}_${row.chunkIndex}`,
+              documentId,
+              row.content,
+              row.chunkIndex,
+              toVectorLiteral(row.embedding)
+            )
+            return `($${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}::vector, now())`
+          })
+          .join(",\n")
+
+        // Values are bound as parameters; only placeholders are interpolated.
+        await tx.$executeRawUnsafe(
+          `INSERT INTO "DocumentChunk"
+             ("id", "documentId", "content", "chunkIndex", "embedding", "createdAt")
+           VALUES ${values}`,
+          ...params
+        )
+      }
+    },
+    { timeout: 120_000, maxWait: 30_000 }
+  )
+}
+
 /**
  * Full document AI processing pipeline:
  *
- * Original file
- *      ↓
- * Storage download
- *      ↓
- * Complete text extraction
- *      ↓
- * AI summary
- *      ↓
- * Complete text chunking
- *      ↓
- * Embeddings
- *      ↓
- * pgvector
- *      ↓
- * COMPLETE extracted text stored
- *      ↓
- * READY
+ * Storage download → text extraction → summary → chunking →
+ * embeddings → atomic chunk replacement → READY
  *
- * This function runs in the background after upload.
+ * Runs in the background via enqueueDocumentProcessing().
+ * Never throws: every failure marks the document FAILED.
  */
 export async function processDocument(
   documentId: string
 ): Promise<void> {
+  try {
+    await runPipeline(documentId)
+  } catch (err) {
+    console.error(
+      `[pipeline] failed for ${documentId}:`,
+      (err as Error)?.message ?? err
+    )
+
+    await markFailed(documentId)
+  }
+}
+
+async function runPipeline(documentId: string): Promise<void> {
   const doc =
     await prisma.document.findUnique({
       where: {
@@ -81,40 +234,23 @@ export async function processDocument(
       },
     })
 
-  if (!doc) {
+  if (!doc || doc.deletedAt) {
     console.error(
       `[pipeline] document not found: ${documentId}`
     )
     return
   }
 
-  /**
-   * Check whether an AI provider is configured.
-   */
-  const provider =
-    env.ai.provider
+  const provider = env.ai.provider
 
   const hasAI =
     provider === "ollama" ||
-    (
-      provider === "gemini" &&
-      Boolean(
-        env.ai.geminiApiKey
-      )
-    ) ||
-    (
-      provider === "openai" &&
-      Boolean(
-        env.ai.openaiApiKey
-      )
-    )
+    (provider === "gemini" && Boolean(env.ai.geminiApiKey)) ||
+    (provider === "openai" && Boolean(env.ai.openaiApiKey))
 
   /**
-   * If AI is not configured, don't break
-   * document uploading.
-   *
-   * The document can still be found using
-   * normal metadata search.
+   * If AI is not configured, don't break document uploading.
+   * The document can still be found using normal metadata search.
    */
   if (!hasAI) {
     console.log(
@@ -122,149 +258,80 @@ export async function processDocument(
     )
 
     await prisma.document.update({
-      where: {
-        id: documentId,
-      },
-      data: {
-        status: "READY",
-      },
+      where: { id: documentId },
+      data: { status: "READY" },
     })
 
     return
   }
 
-  try {
-    /**
-     * ----------------------------------------
-     * STEP 1 — PROCESSING
-     * ----------------------------------------
-     */
+  await prisma.document.update({
+    where: { id: documentId },
+    data: { status: "PROCESSING" },
+  })
+
+  console.log(
+    `[pipeline] starting ${documentId}: "${doc.title}"`
+  )
+
+  /* STEP 1 — download original file */
+  const buffer =
+    await storage.download(
+      doc.storagePath
+    )
+
+  console.log(
+    `[pipeline] downloaded ${documentId}: ${buffer.length} bytes`
+  )
+
+  /* STEP 2 — complete text extraction (PDF, scanned PDF, image, DOCX, XLSX) */
+  const text = (
+    await extractText(
+      buffer,
+      doc.fileType as FileType,
+      doc.mimeType
+    )
+  ).trim()
+
+  console.log(
+    `[pipeline] extracted ${documentId}: ${text.length} characters`
+  )
+
+  /* STEP 3 — empty document: nothing to embed */
+  if (!text) {
+    await replaceChunks(documentId, [])
+
     await prisma.document.update({
-      where: {
-        id: documentId,
-      },
+      where: { id: documentId },
       data: {
-        status: "PROCESSING",
+        status: "READY",
+        extractedText: "",
+        summary: null,
+        ...fieldsToColumns(null),
       },
     })
 
     console.log(
-      `[pipeline] starting ${documentId}: "${doc.title}"`
+      `[pipeline] ${documentId}: no extractable text`
     )
 
-    /**
-     * ----------------------------------------
-     * STEP 2 — DOWNLOAD ORIGINAL FILE
-     * ----------------------------------------
-     */
-    const buffer =
-      await storage.download(
-        doc.storagePath
-      )
-
-    console.log(
-      `[pipeline] downloaded ${documentId}: ${buffer.length} bytes`
+    await createReadyNotification(
+      doc.uploadedById,
+      doc.title
     )
 
-    /**
-     * ----------------------------------------
-     * STEP 3 — COMPLETE TEXT EXTRACTION
-     * ----------------------------------------
-     *
-     * extractText() now supports:
-     *
-     * - normal PDFs
-     * - scanned PDFs
-     * - images
-     * - DOCX
-     * - XLSX
-     */
-    const extracted =
-      await extractText(
-        buffer,
-        doc.fileType as FileType,
-        doc.mimeType
-      )
+    return
+  }
 
-    const text =
-      extracted.trim()
+  const ai = getAIProvider()
 
-    console.log(
-      `[pipeline] extracted ${documentId}: ${text.length} characters`
-    )
+  /* STEP 4 — summary (optional; failure is non-fatal) */
+  let summary: string | undefined
 
-    /**
-     * ----------------------------------------
-     * STEP 4 — EMPTY DOCUMENT
-     * ----------------------------------------
-     *
-     * If no text was extracted, don't try
-     * embedding an empty document.
-     */
-    if (!text) {
-      await prisma.$executeRaw`
-        DELETE FROM "DocumentChunk"
-        WHERE "documentId" = ${documentId}
-      `
-
-      await prisma.document.update({
-        where: {
-          id: documentId,
-        },
-        data: {
-          status: "READY",
-
-          /**
-           * Explicitly store empty text.
-           */
-          extractedText: "",
-
-          summary: null,
-        },
-      })
-
-      console.log(
-        `[pipeline] ${documentId}: no extractable text`
-      )
-
-      await createReadyNotification(
-        doc.uploadedById,
-        doc.title
-      )
-
-      return
-    }
-
-    /**
-     * Get configured AI provider.
-     */
-    const ai =
-      getAIProvider()
-
-    /**
-     * ----------------------------------------
-     * STEP 5 — GENERATE SUMMARY
-     * ----------------------------------------
-     *
-     * Summary is optional.
-     *
-     * If Gemini/Ollama/OpenAI summary generation
-     * fails, the document will STILL be indexed.
-     */
-    let summary:
-      | string
-      | undefined
-
-    try {
-      const summarySource =
-        text.slice(
-          0,
-          SUMMARY_MAX_CHARS
-        )
-
-      const generated =
-        await ai.chat(
-          `
+  try {
+    const generated =
+      await ai.chat(
+        `
 You are a document summarization assistant for a company Document Management System.
 
 Rules:
@@ -276,302 +343,153 @@ Rules:
 - Keep the summary concise.
 - Summarize the actual document, not the user's request.
 - Mention important document purpose, subject, product/company name, dates, test information, specifications or conclusions when they are present.
-          `.trim(),
-          `
+        `.trim(),
+        `
 DOCUMENT CONTENT:
 
-${summarySource}
-          `.trim()
-        )
+${text.slice(0, SUMMARY_MAX_CHARS)}
+        `.trim()
+      )
 
-      if (
-        generated?.trim()
-      ) {
-        summary =
-          generated
-            .trim()
-            .slice(
-              0,
-              1200
-            )
-      }
+    if (generated?.trim()) {
+      summary = generated.trim().slice(0, 1200)
+    }
 
-      console.log(
-        `[pipeline] summary generated for ${documentId}`
+    console.log(
+      `[pipeline] summary generated for ${documentId}`
+    )
+  } catch (err) {
+    console.error(
+      `[pipeline] summary failed for ${documentId}:`,
+      (err as Error).message
+    )
+  }
+
+  /* STEP 4b — structured key fields (optional; failure is non-fatal) */
+  const { fields: keyFields, ok: fieldsOk } = await tryExtractKeyFields(
+    text,
+    doc.title,
+    doc.fileName
+  )
+
+  if (!summary && keyFields?.summary) {
+    summary = keyFields.summary
+  }
+
+  console.log(
+    `[pipeline] ${documentId}: key fields ${keyFields ? `found (${keyFields.docKind ?? "?"})` : "not found"}`
+  )
+
+  /* STEP 5 — chunk the complete text */
+  const chunks = chunkText(text)
+
+  // Context line embedded with every chunk (not stored in chunk content),
+  // so a row like "Qty | Rate" still matches "L&T PO" queries.
+  const contextPrefix = chunkContextPrefix(doc.title, keyFields)
+
+  console.log(
+    `[pipeline] ${documentId}: ${chunks.length} chunks created`
+  )
+
+  if (chunks.length > MAX_CHUNKS_PER_DOCUMENT) {
+    throw new Error(
+      `Document generated ${chunks.length} chunks, exceeding safety limit of ${MAX_CHUNKS_PER_DOCUMENT}`
+    )
+  }
+
+  /*
+   * STEP 6 — embeddings.
+   * Built in memory first; existing chunks stay searchable until the
+   * atomic replacement below.
+   */
+  const rows: { chunkIndex: number; content: string; embedding: number[] }[] = []
+  let skippedCount = 0
+
+  for (
+    let start = 0;
+    start < chunks.length;
+    start += EMBEDDING_BATCH_SIZE
+  ) {
+    const batch = chunks.slice(start, start + EMBEDDING_BATCH_SIZE)
+
+    console.log(
+      `[pipeline] ${documentId}: embedding chunks ${start + 1}-${start + batch.length}/${chunks.length}`
+    )
+
+    let embeddings: number[][] = []
+
+    try {
+      embeddings = await ai.embed(
+        batch.map((content) => `${contextPrefix}\n${content}`)
       )
     } catch (err) {
+      // AIProviderError is sanitised (no headers / API keys).
       console.error(
-        `[pipeline] summary failed for ${documentId}:`,
+        `[pipeline] embedding batch failed for ${documentId}:`,
         (err as Error).message
       )
 
-      /**
-       * Non-fatal.
-       *
-       * The actual extracted text and vectors
-       * remain the source of truth.
-       */
+      skippedCount += batch.length
+      continue
     }
 
-    /**
-     * ----------------------------------------
-     * STEP 6 — COMPLETE DOCUMENT CHUNKING
-     * ----------------------------------------
-     *
-     * IMPORTANT:
-     *
-     * We pass the COMPLETE extracted text.
-     *
-     * There is NO:
-     *
-     * text.slice(0, 20000)
-     *
-     * here.
-     */
-    const chunks =
-      chunkText(
-        text
-      )
+    batch.forEach((content, j) => {
+      const embedding = embeddings?.[j]
 
-    console.log(
-      `[pipeline] ${documentId}: ${chunks.length} chunks created`
-    )
-
-    if (
-      chunks.length >
-      MAX_CHUNKS_PER_DOCUMENT
-    ) {
-      throw new Error(
-        `Document generated ${chunks.length} chunks, exceeding safety limit of ${MAX_CHUNKS_PER_DOCUMENT}`
-      )
-    }
-
-    /**
-     * ----------------------------------------
-     * STEP 7 — DELETE OLD CHUNKS
-     * ----------------------------------------
-     *
-     * Critical for re-processing.
-     *
-     * Suppose a document was processed yesterday
-     * and today we process it again.
-     *
-     * Old vectors must not remain.
-     */
-    await prisma.$executeRaw`
-      DELETE FROM "DocumentChunk"
-      WHERE "documentId" = ${documentId}
-    `
-
-    /**
-     * ----------------------------------------
-     * STEP 8 — EMBEDDINGS
-     * ----------------------------------------
-     */
-    let embeddedCount = 0
-    let skippedCount = 0
-
-    for (
-      let start = 0;
-      start < chunks.length;
-      start += EMBEDDING_BATCH_SIZE
-    ) {
-      const batch =
-        chunks.slice(
-          start,
-          start +
-            EMBEDDING_BATCH_SIZE
-        )
-
-      console.log(
-        `[pipeline] ${documentId}: embedding chunks ${start + 1}-${Math.min(
-          start + batch.length,
-          chunks.length
-        )}/${chunks.length}`
-      )
-
-      let embeddings:
-        number[][] = []
-
-      try {
-        embeddings =
-          await ai.embed(
-            batch
-          )
-      } catch (err) {
-        console.error(
-          `[pipeline] embedding batch failed for ${documentId}:`,
-          (err as Error).message
-        )
-
-        /**
-         * Do not crash the entire processing job
-         * because one embedding batch failed.
-         */
-        skippedCount +=
-          batch.length
-
-        continue
+      if (!embedding || embedding.length === 0) {
+        skippedCount++
+        return
       }
 
-      /**
-       * Store every returned embedding.
-       */
-      for (
-        let j = 0;
-        j < batch.length;
-        j++
-      ) {
-        const chunk =
-          batch[j]
+      rows.push({ chunkIndex: start + j, content, embedding })
+    })
+  }
 
-        const embedding =
-          embeddings?.[j]
-
-        const chunkIndex =
-          start + j
-
-        /**
-         * Missing embedding.
-         */
-        if (
-          !embedding ||
-          embedding.length === 0
-        ) {
-          skippedCount++
-
-          console.warn(
-            `[pipeline] missing embedding for ${documentId}, chunk ${chunkIndex}`
-          )
-
-          continue
-        }
-
-        /**
-         * Stable chunk ID.
-         *
-         * This also makes debugging easier.
-         */
-        const chunkId =
-          `chk_${documentId}_${chunkIndex}`
-
-        const vector =
-          toVectorLiteral(
-            embedding
-          )
-
-        /**
-         * Prisma cannot directly insert the
-         * Unsupported(vector) field, therefore
-         * raw SQL is used.
-         */
-        await prisma.$executeRawUnsafe(
-          `
-          INSERT INTO "DocumentChunk"
-            (
-              "id",
-              "documentId",
-              "content",
-              "chunkIndex",
-              "embedding",
-              "createdAt"
-            )
-          VALUES
-            (
-              $1,
-              $2,
-              $3,
-              $4,
-              $5::vector,
-              now()
-            )
-          `,
-          chunkId,
-          documentId,
-          chunk,
-          chunkIndex,
-          vector
-        )
-
-        embeddedCount++
-      }
-    }
-
-    /**
-     * ----------------------------------------
-     * STEP 9 — SAVE COMPLETE DOCUMENT TEXT
-     * ----------------------------------------
-     *
-     * THIS IS THE IMPORTANT FIX.
-     *
-     * Previous:
-     *
-     * extractedText: text.slice(0, 20000)
-     *
-     * That discarded everything after 20,000
-     * characters.
-     *
-     * Now:
-     *
-     * extractedText: text
-     *
-     * The complete extracted document remains
-     * available to the DMS.
-     */
+  /*
+   * Nothing could be embedded → the document is not searchable by AI.
+   * Mark FAILED so it can be reprocessed, instead of a misleading READY.
+   * Existing chunks (from a previous successful run) are left in place.
+   */
+  if (rows.length === 0) {
     await prisma.document.update({
-      where: {
-        id: documentId,
-      },
+      where: { id: documentId },
       data: {
-        status: "READY",
-
-        /**
-         * COMPLETE TEXT.
-         */
-        extractedText:
-          text,
-
+        status: "FAILED",
+        extractedText: text,
         summary,
+        ...fieldsToColumns(keyFields, fieldsOk),
       },
     })
 
-    /**
-     * ----------------------------------------
-     * STEP 10 — NOTIFICATION
-     * ----------------------------------------
-     */
-    await createReadyNotification(
-      doc.uploadedById,
-      doc.title
-    )
-
-    console.log(
-      `[pipeline] processed ${documentId}: ${embeddedCount} chunks embedded, ${skippedCount} skipped, ${text.length} characters stored`
-    )
-  } catch (err) {
-    /**
-     * ----------------------------------------
-     * FAILURE
-     * ----------------------------------------
-     */
     console.error(
-      `[pipeline] failed for ${documentId}:`,
-      (err as Error).message
+      `[pipeline] ${documentId}: all ${chunks.length} chunks failed to embed; marked FAILED`
     )
 
-    await prisma.document
-      .update({
-        where: {
-          id: documentId,
-        },
-        data: {
-          status: "FAILED",
-        },
-      })
-      .catch(
-        () => {}
-      )
+    return
   }
+
+  /* STEP 7 — atomically replace chunks */
+  await replaceChunks(documentId, rows)
+
+  /* STEP 8 — store complete text and mark READY */
+  await prisma.document.update({
+    where: { id: documentId },
+    data: {
+      status: "READY",
+      extractedText: text,
+      summary,
+      ...fieldsToColumns(keyFields, fieldsOk),
+    },
+  })
+
+  await createReadyNotification(
+    doc.uploadedById,
+    doc.title
+  )
+
+  console.log(
+    `[pipeline] processed ${documentId}: ${rows.length} chunks embedded, ${skippedCount} skipped, ${text.length} characters stored`
+  )
 }
 
 /**
