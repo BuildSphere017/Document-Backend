@@ -740,9 +740,9 @@ export async function quickComplete(
     try {
       response = await request(true)
     } catch (err: any) {
-      // Some models reject thinkingBudget 0: remember and retry without it.
-      const message = String(err?.response?.data?.error?.message ?? "")
-      if (quickThinkingOff && err?.response?.status === 400 && /think/i.test(message)) {
+      // Some models (e.g. gemini-3.5-flash-lite) reject thinkingBudget 0 with a
+      // generic "invalid argument" 400: remember and retry without it.
+      if (quickThinkingOff && err?.response?.status === 400) {
         quickThinkingOff = false
         response = await request(false)
       } else {
