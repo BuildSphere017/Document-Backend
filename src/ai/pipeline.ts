@@ -77,6 +77,21 @@ const rerunRequested = new Set<string>()
  *   again while running, it is re-run once the current run finishes.
  * - Never throws and never produces an unhandled rejection.
  */
+/**
+ * Make extracted text safe to store in Postgres.
+ * Some PDFs contain NUL (0x00) bytes and other control characters, which
+ * Postgres rejects ("invalid byte sequence for encoding UTF8: 0x00") — that
+ * made the whole document FAILED. Tabs and newlines are kept; lone UTF-16
+ * surrogates (broken characters) are dropped too.
+ */
+export function sanitizeText(text: string): string {
+  return text
+    .replace(/\u0000/g, "")
+    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+    .trim()
+}
+
 export function enqueueDocumentProcessing(documentId: string): void {
   if (running.has(documentId)) {
     rerunRequested.add(documentId)
@@ -285,13 +300,13 @@ async function runPipeline(documentId: string): Promise<void> {
   )
 
   /* STEP 2 — complete text extraction (PDF, scanned PDF, image, DOCX, XLSX) */
-  const text = (
+  const text = sanitizeText(
     await extractText(
       buffer,
       doc.fileType as FileType,
       doc.mimeType
     )
-  ).trim()
+  )
 
   console.log(
     `[pipeline] extracted ${documentId}: ${text.length} characters`
