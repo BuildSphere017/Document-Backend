@@ -86,6 +86,55 @@ export function applyRerank<T>(hits: T[], scores: number[], keep: number, minKee
   return chosen.slice(0, keep).map((item) => item.hit)
 }
 
+const SNIPPET_STOPWORDS = new Set([
+  "what", "which", "who", "how", "the", "and", "for", "are", "was", "with", "from", "this",
+  "that", "does", "about", "tell", "show", "give", "kya", "hai", "kitna", "kitni", "batao",
+  "dikhao", "ka", "ki", "ke", "mein",
+])
+
+/**
+ * The `size` characters of `content` that best cover the question's words.
+ * Words already in the title ("MAK", "PREMIX") are ignored: the title is shown
+ * anyway, and they would pull the window to the start of every passage. So for
+ * "shelf life of MAK Premix" the window lands on "SHELF LIFE 12 months …" even
+ * when that line is far into the passage.
+ */
+export function focusedSnippet(content: string, question: string, title = "", size = SNIPPET_CHARS): string {
+  const text = content.replace(/\s+/g, " ").trim()
+  if (text.length <= size) return text
+
+  const titleWords = new Set(title.toLowerCase().split(/[^\p{L}\p{N}]+/u))
+  const words = [
+    ...new Set(
+      question
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((word) => word.length >= 3 && !SNIPPET_STOPWORDS.has(word) && !titleWords.has(word))
+    ),
+  ]
+  if (!words.length) return text.slice(0, size)
+
+  const lower = text.toLowerCase()
+  const lead = Math.floor(size / 4)
+  let bestStart = 0
+  let bestScore = 0
+
+  for (const word of words) {
+    for (let at = lower.indexOf(word); at !== -1; at = lower.indexOf(word, at + 1)) {
+      const start = Math.max(0, Math.min(at - lead, text.length - size))
+      const window = lower.slice(start, start + size)
+      const score = words.filter((w) => window.includes(w)).length
+      if (score > bestScore) {
+        bestScore = score
+        bestStart = start
+      }
+    }
+  }
+
+  const snippet = text.slice(bestStart, bestStart + size)
+  return `${bestStart > 0 ? "…" : ""}${snippet}${bestStart + size < text.length ? "…" : ""}`
+}
+
 /** Rerank `hits` for `question`; returns at most `keep` hits. Never throws. */
 export async function rerankHits(
   question: string,
@@ -98,9 +147,11 @@ export async function rerankHits(
   const passages = candidates
     .map(
       (hit, index) =>
-        `[${index + 1}] ${hit.title}${hit.page ? ` (page ${hit.page})` : ""}\n${(hit.content ?? "")
-          .replace(/\s+/g, " ")
-          .slice(0, SNIPPET_CHARS)}`
+        `[${index + 1}] ${hit.title}${hit.page ? ` (page ${hit.page})` : ""}\n${focusedSnippet(
+          hit.content ?? "",
+          question,
+          hit.title ?? ""
+        )}`
     )
     .join("\n\n")
 

@@ -41,3 +41,21 @@ test("weak matches are hidden but at least 3 results remain", () => {
   const rows = [1, 0.9, 0.1, 0.05, 0.5].map((confidence) => ({ confidence }))
   assert.deepEqual(dropWeakResults(rows).map((r) => r.confidence), [1, 0.9, 0.1, 0.5])
 })
+
+import { focusedSnippet } from "../src/services/ai/rerank.js"
+
+test("focusedSnippet finds the asked-for line deep in a passage (MAK Premix shelf life)", () => {
+  const content =
+    "TECHNICAL DATA SHEET MAK PREMIX Instant Cold-Mix Road Repair Compound DESCRIPTION " +
+    "x".repeat(600) +
+    " Skid resistance (BPT) dry / wet 90 / 70 (min) SHELF LIFE 12 months from the date of manufacture. PACKAGING Pack Sizes 25 kg pack."
+  const snippet = focusedSnippet(content, "what is shelf life of mak premix", "MAK_PREMIX_TDS", 400)
+  assert.ok(snippet.includes("SHELF LIFE 12 months"), snippet)
+  assert.ok(snippet.length <= 402)
+})
+
+test("focusedSnippet falls back to the start when no question word is present", () => {
+  const content = "abc ".repeat(200)
+  // Start of the passage, with "…" marking that it was cut.
+  assert.equal(focusedSnippet(content, "zzz", "", 50), `${content.slice(0, 50)}…`)
+})
