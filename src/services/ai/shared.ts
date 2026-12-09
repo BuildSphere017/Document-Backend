@@ -39,7 +39,12 @@ export interface AIResult {
   fileName: string
   fileType: string
   matchedParagraph: string
+  /** Strength relative to the best result (1 = best). */
   confidence: number
+  /** best | strong | related */
+  relevance?: "best" | "strong" | "related"
+  /** Why it matched: name, details, text, meaning (strongest first). */
+  reasons?: string[]
   matchType: string
 }
 

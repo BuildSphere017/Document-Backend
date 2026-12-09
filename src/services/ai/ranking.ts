@@ -1,4 +1,3 @@
-import { MAX_DISTANCE } from "./shared.js"
 import type { ChunkHit, DocumentCandidate, AIResult } from "./shared.js"
 import { normalizeText } from "./intent.js"
 
@@ -113,61 +112,85 @@ export function makeAIResults(
   keywordDocs: DocumentCandidate[],
   limit = 10
 ): AIResult[] {
-  const uniqueHits =
-    dedupeByDoc(hits).slice(
-      0,
-      limit
-    )
+  // A document counts once; its best-ranked chunk represents it.
+  const uniqueHits = dedupeByDoc(hits).slice(0, limit)
+  if (!uniqueHits.length) return []
 
-  return uniqueHits.map(
-    (hit) => {
-      const semantic =
-        semanticHits.find(
-          (item) =>
-            item.documentId ===
-            hit.documentId
-        )
+  // Which retrievers found each DOCUMENT (any of its chunks).
+  const docSources = new Map<string, Set<string>>()
+  for (const hit of hits as Array<ChunkHit & { sources?: string[] }>) {
+    const set = docSources.get(hit.documentId) ?? new Set<string>()
+    for (const source of hit.sources ?? []) set.add(source)
+    docSources.set(hit.documentId, set)
+  }
+  const semanticIds = new Set(semanticHits.map((hit) => hit.documentId))
+  const keywordIds = new Set(keywordDocs.map((doc) => doc.id))
 
-      const confidence =
-        semantic
-          ? Math.max(
-              0,
-              Math.min(
-                1,
-                1 -
-                  semantic.distance /
-                    MAX_DISTANCE
-              )
-            )
-          : 0.75
-
-      const lexical =
-        keywordDocs.some(
-          (document) =>
-            document.id ===
-            hit.documentId
-        )
-
-      return {
-        documentId:
-          hit.documentId,
-        title:
-          hit.title,
-        fileName:
-          hit.fileName,
-        fileType:
-          hit.fileType,
-        matchedParagraph:
-          hit.content?.slice(
-            0,
-            500
-          ) ?? "",
-        confidence,
-        matchType:
-          lexical
-            ? "keyword"
-            : "semantic",
-      }
-    }
+  const scores = uniqueHits.map((hit, index) =>
+    fusedScoreOf(hit) ?? Math.max(0.2, 1 - index * 0.12)
   )
+  const top = Math.max(...scores) || 1
+
+  const results = uniqueHits.map((hit, index) => {
+    const relative = Math.max(0, Math.min(1, scores[index] / top))
+    const sources = docSources.get(hit.documentId) ?? new Set<string>()
+    if (semanticIds.has(hit.documentId)) sources.add("semantic")
+    if (keywordIds.has(hit.documentId)) sources.add("keyword")
+    const reasons = matchReasons([...sources])
+
+    return {
+      documentId: hit.documentId,
+      title: hit.title,
+      fileName: hit.fileName,
+      fileType: hit.fileType,
+      matchedParagraph: hit.content?.slice(0, 500) ?? "",
+      // Strength relative to the best result on this page (1 = best).
+      confidence: relative,
+      relevance: relevanceTier(relative),
+      reasons,
+      // Kept for older clients: the strongest reason.
+      matchType: reasons[0] ?? "meaning",
+    }
+  })
+
+  return dropWeakResults(results)
+}
+
+/** Fused (hybrid) score when the hit came from hybrid retrieval. */
+function fusedScoreOf(hit: ChunkHit): number | undefined {
+  const score = (hit as ChunkHit & { fusedScore?: number }).fusedScore
+  return typeof score === "number" && Number.isFinite(score) && score > 0 ? score : undefined
+}
+
+/** How a result relates to the best one: shown as a label, not a fake percentage. */
+export function relevanceTier(relative: number): "best" | "strong" | "related" {
+  if (relative >= 0.8) return "best"
+  if (relative >= 0.45) return "strong"
+  return "related"
+}
+
+/** Retriever names → user-facing reasons, strongest first, no duplicates. */
+const REASON_OF: Record<string, string> = {
+  title: "name",
+  named: "name",
+  fuzzy: "name",
+  fields: "details",
+  fulltext: "text",
+  keyword: "text",
+  semantic: "meaning",
+}
+const REASON_ORDER = ["name", "details", "text", "meaning"]
+
+export function matchReasons(sources: string[]): string[] {
+  const reasons = new Set(sources.map((source) => REASON_OF[source]).filter(Boolean))
+  return REASON_ORDER.filter((reason) => reasons.has(reason))
+}
+
+/** Results weaker than this (relative to the best) are hidden… */
+export const WEAK_RESULT_THRESHOLD = 0.3
+/** …but always keep at least this many. */
+const MIN_RESULTS = 3
+
+export function dropWeakResults<T extends { confidence: number }>(results: T[]): T[] {
+  return results.filter((result, index) => index < MIN_RESULTS || result.confidence >= WEAK_RESULT_THRESHOLD)
 }
