@@ -1,3 +1,4 @@
+import { BCRYPT_ROUNDS } from "./auth.service.js"
 import bcrypt from "bcryptjs"
 import { prisma } from "../config/prisma.js"
 import { ApiError } from "../utils/ApiError.js"
@@ -25,7 +26,7 @@ export const settingsService = {
     if (!u) throw ApiError.notFound("User not found")
     const ok = await bcrypt.compare(currentPassword, u.passwordHash)
     if (!ok) throw ApiError.badRequest("Current password is incorrect")
-    const passwordHash = await bcrypt.hash(newPassword, 12)
+    const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS)
     // Revoke all existing sessions; the client must sign in again.
     await prisma.user.update({ where: { id: userId }, data: { passwordHash, tokenVersion: { increment: 1 } } })
     return { success: true }

@@ -54,8 +54,14 @@ const timed = async <T>(
   }
 }
 
+/**
+ * bcrypt cost for password hashes. 10 is the widely recommended minimum and
+ * ~4x faster than 12 — important on a small (shared-CPU) server.
+ */
+export const BCRYPT_ROUNDS = 10
+
 /** bcrypt hash of a random string, used to equalise timing for unknown usernames. */
-const DUMMY_HASH = bcrypt.hashSync("dummy-password-for-timing", 10)
+const DUMMY_HASH = bcrypt.hashSync("dummy-password-for-timing", BCRYPT_ROUNDS)
 
 export const authService = {
   /** Revoke every token issued to this user so far. */
@@ -112,6 +118,17 @@ export const authService = {
     // Only reveal "disabled" to someone who knows the password.
     if (user.status === "DISABLED") {
       throw ApiError.forbidden("This account has been disabled")
+    }
+
+    // Older hashes used cost 12, which takes ~1.5 s per login on the free
+    // server. Re-hash once at the current cost (10) — transparent to the user.
+    if (bcrypt.getRounds(user.passwordHash) > BCRYPT_ROUNDS) {
+      void bcrypt
+        .hash(input.password, BCRYPT_ROUNDS)
+        .then((passwordHash) =>
+          prisma.user.update({ where: { id: user.id }, data: { passwordHash } }),
+        )
+        .catch((err) => console.error("[auth] password rehash failed", err?.message ?? err))
     }
 
     void prisma.user

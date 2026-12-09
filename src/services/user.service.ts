@@ -1,3 +1,4 @@
+import { BCRYPT_ROUNDS } from "./auth.service.js"
 import bcrypt from "bcryptjs"
 import { prisma } from "../config/prisma.js"
 import { ApiError } from "../utils/ApiError.js"
@@ -49,7 +50,7 @@ export const userService = {
       throw ApiError.conflict("Username is already taken")
     }
 
-    const passwordHash = await bcrypt.hash(input.password, 12)
+    const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS)
 
     return prisma.user.create({
       data: {
@@ -151,7 +152,7 @@ export const userService = {
       throw ApiError.notFound("User not found")
     }
 
-    const passwordHash = await bcrypt.hash(password, 12)
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS)
 
     await prisma.user.update({
       where: { id },
