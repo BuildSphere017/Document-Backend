@@ -90,7 +90,7 @@ export function displayFileName(title: string, fileName: string): string {
 
 /**
  * ZIP filename, dated in India time:
- *   no label            → "Makphalt-TDS-2026-12-15.zip" (a hand-picked selection)
+ *   no label            → "Makphalt-Documents-2026-12-15.zip" (a hand-picked selection)
  *   label "Bitumen VG"  → "Makphalt-Bitumen VG-2026-12-15.zip" (category / folder)
  */
 export function zipArchiveName(label?: string, now = new Date()): string {
@@ -110,7 +110,7 @@ export function zipArchiveName(label?: string, now = new Date()): string {
     .replace(/[. ]+$/g, "")
     .slice(0, 80)
 
-  return `Makphalt-${safeLabel || "TDS"}-${date}.zip`
+  return `Makphalt-${safeLabel || "Documents"}-${date}.zip`
 }
 
 /**

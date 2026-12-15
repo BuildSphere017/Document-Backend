@@ -237,7 +237,7 @@ describe("POST /documents/download-zip (direct stream)", () => {
     assert.equal(res.headers.get("content-type"), "application/zip")
     assert.match(
       res.headers.get("content-disposition") ?? "",
-      new RegExp(`^attachment; filename="Makphalt-TDS-${DATE}\\.zip"`),
+      new RegExp(`^attachment; filename="Makphalt-Documents-${DATE}\\.zip"`),
     )
 
     const zip = await readZip(res)
@@ -397,7 +397,7 @@ describe("prepare + single-use link", () => {
     assert.match(info.url, /^\/documents\/download-zip\/[A-Za-z0-9_-]{43}$/)
     assert.equal(info.fileCount, 2)
     assert.equal(info.unavailableCount, 1)
-    assert.match(info.fileName, new RegExp(`^Makphalt-TDS-${DATE}\\.zip$`))
+    assert.match(info.fileName, new RegExp(`^Makphalt-Documents-${DATE}\\.zip$`))
 
     const token = info.url.split("/").pop()
     const first = await fetch(`${baseUrl}/zip/${token}`)
@@ -450,8 +450,8 @@ describe("zip naming helpers", () => {
     const { zipArchiveName } = await import("../src/utils/zipNames.js")
     // 20:00 UTC on 14 Dec is already 15 Dec in India.
     const at = new Date("2026-12-14T20:00:00Z")
-    assert.equal(zipArchiveName(undefined, at), "Makphalt-TDS-2026-12-15.zip")
+    assert.equal(zipArchiveName(undefined, at), "Makphalt-Documents-2026-12-15.zip")
     assert.equal(zipArchiveName('PO: "Acme"', at), "Makphalt-PO Acme-2026-12-15.zip")
-    assert.equal(zipArchiveName("  ", at), "Makphalt-TDS-2026-12-15.zip")
+    assert.equal(zipArchiveName("  ", at), "Makphalt-Documents-2026-12-15.zip")
   })
 })
