@@ -1,6 +1,7 @@
 
 import { Router } from "express"
 import { documentController } from "../controllers/document.controller.js"
+import { zipController } from "../controllers/zip.controller.js"
 import {
   authenticate,
   authorize,
@@ -15,10 +16,21 @@ import {
   createShareSchema,
   bulkUploadSchema,
   setTagsSchema,
+  downloadZipSchema,
 } from "../validation/document.validation.js"
 import { asyncHandler } from "../utils/asyncHandler.js"
+import { zipLimiter } from "../middleware/rateLimit.middleware.js"
 
 const router = Router()
+
+// ZIP download link from POST /download-zip/prepare. Registered BEFORE
+// authenticate: the single-use 2-minute token is the authorisation, so the
+// browser can fetch it straight from the API origin without the session
+// cookie (which belongs to the web app's domain in production).
+router.get(
+  "/download-zip/:token",
+  asyncHandler(zipController.downloadTicket),
+)
 
 router.use(authenticate)
 
@@ -29,11 +41,21 @@ router.get(
   asyncHandler(documentController.list),
 )
 
-// ADMIN only: download active PDFs in a category as a ZIP
-router.get(
-  "/category/:categoryId/zip",
-  authorize("ADMIN"),
-  asyncHandler(documentController.downloadCategoryZip),
+// Anyone authenticated: download several documents as one ZIP.
+// Visibility rules are applied per document in the service.
+// The web app uses prepare + the link above; this streams directly.
+router.post(
+  "/download-zip/prepare",
+  zipLimiter,
+  validate(downloadZipSchema),
+  asyncHandler(zipController.prepare),
+)
+
+router.post(
+  "/download-zip",
+  zipLimiter,
+  validate(downloadZipSchema),
+  asyncHandler(zipController.download),
 )
 
 // Download a document

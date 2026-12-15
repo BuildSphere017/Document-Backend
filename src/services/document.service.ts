@@ -270,34 +270,51 @@ function buildListOrderBy(
   }
 }
 
-export const documentService = {
-  async list(
-    userId: string,
-    role: Role,
-    params: ListDocumentsInput,
-  ) {
-    const {
-      q,
-      categoryId,
-      folderId,
-      page,
-      pageSize,
-      tagId,
-      pinned,
-      fileType,
-      status,
-      sortBy,
-      sortDir,
-      docKind,
-      party,
-      referenceNumber,
-      dateFrom,
-      dateTo,
-      amountMin,
-      amountMax,
-    } = params
+/** Filters shared by the documents list and ZIP downloads. */
+export type DocumentListFilters = Partial<
+  Pick<
+    ListDocumentsInput,
+    | "q"
+    | "categoryId"
+    | "folderId"
+    | "tagId"
+    | "pinned"
+    | "fileType"
+    | "status"
+    | "docKind"
+    | "party"
+    | "referenceNumber"
+    | "dateFrom"
+    | "dateTo"
+    | "amountMin"
+    | "amountMax"
+  >
+>
 
-    const allowed = await visibleCategoryIds(userId, role)
+/**
+ * Prisma `where` for active documents matching the list filters, limited
+ * to what `allowed` (from visibleCategoryIds) lets the user see.
+ */
+export function buildDocumentWhere(
+  allowed: string[] | null,
+  filters: DocumentListFilters,
+): Prisma.DocumentWhereInput {
+  const {
+    q,
+    categoryId,
+    folderId,
+    tagId,
+    pinned,
+    fileType,
+    status,
+    docKind,
+    party,
+    referenceNumber,
+    dateFrom,
+    dateTo,
+    amountMin,
+    amountMax,
+  } = filters
 
     const where: any = { deletedAt: null }
 
@@ -400,6 +417,20 @@ if (q?.trim()) {
   }
 }
 
+  return where
+}
+
+export const documentService = {
+  async list(
+    userId: string,
+    role: Role,
+    params: ListDocumentsInput,
+  ) {
+    const { page, pageSize, sortBy, sortDir } = params
+
+    const allowed = await visibleCategoryIds(userId, role)
+
+    const where = buildDocumentWhere(allowed, params)
 
     const [items, total] = await Promise.all([
       prisma.document.findMany({
@@ -718,158 +749,6 @@ if (q?.trim()) {
     return {
       total: files.length,
       results,
-    }
-  },
-
-  /**
-   * Return active PDFs for an Admin category ZIP export.
-   * Only documents belonging to the selected category are included.
-   * Folder paths are preserved when the folder tree has a root folder
-   * matching the category name. Documents elsewhere remain at ZIP root.
-   * The HTTP route must enforce authorize("ADMIN").
-   */
-  async getCategoryZipData(categoryId: string) {
-    const category = await prisma.category.findUnique({
-      where: { id: categoryId },
-      select: {
-        id: true,
-        name: true,
-      },
-    })
-
-    if (!category) {
-      throw ApiError.notFound("Category not found")
-    }
-
-    const folders = await prisma.folder.findMany({
-      where: { deletedAt: null },
-      select: {
-        id: true,
-        name: true,
-        parentId: true,
-      },
-    })
-
-    const folderById = new Map(
-      folders.map((folder) => [folder.id, folder]),
-    )
-
-    const folderPaths = new Map<string, string>()
-
-    const getFolderPath = (
-      folderId: string,
-      visited = new Set<string>(),
-    ): string => {
-      const cached = folderPaths.get(folderId)
-      if (cached !== undefined) return cached
-
-      if (visited.has(folderId)) return ""
-
-      const folder = folderById.get(folderId)
-      if (!folder) return ""
-
-      visited.add(folderId)
-
-      const parentPath = folder.parentId
-        ? getFolderPath(folder.parentId, visited)
-        : ""
-
-      visited.delete(folderId)
-
-      const path = parentPath
-        ? `${parentPath}/${folder.name}`
-        : folder.name
-
-      folderPaths.set(folderId, path)
-      return path
-    }
-
-    const rootFolderIds = new Set(
-      folders
-        .filter(
-          (folder) =>
-            folder.parentId === null &&
-            folder.name.toLowerCase() === category.name.toLowerCase(),
-        )
-        .map((folder) => folder.id),
-    )
-
-    const categoryFolderIds = new Set<string>()
-
-    for (const folder of folders) {
-      let current: (typeof folder) | undefined = folder
-      const visited = new Set<string>()
-
-      while (current) {
-        if (visited.has(current.id)) break
-        visited.add(current.id)
-
-        if (rootFolderIds.has(current.id)) {
-          categoryFolderIds.add(folder.id)
-          break
-        }
-
-        current = current.parentId
-          ? folderById.get(current.parentId)
-          : undefined
-      }
-    }
-
-    const documents = await prisma.document.findMany({
-      where: {
-        categoryId: category.id,
-        deletedAt: null,
-        OR: [
-          {
-            mimeType: {
-              equals: "application/pdf",
-              mode: "insensitive",
-            },
-          },
-          {
-            fileName: {
-              endsWith: ".pdf",
-              mode: "insensitive",
-            },
-          },
-        ],
-      },
-      select: {
-        id: true,
-        title: true,
-        fileName: true,
-        storagePath: true,
-        folderId: true,
-        createdAt: true,
-      },
-      orderBy: {
-        createdAt: "asc",
-      },
-    })
-
-    if (documents.length === 0) {
-      throw ApiError.notFound(
-        "No active PDF documents found in this category",
-      )
-    }
-
-    const uniqueDocuments = new Map(
-      documents.map((document) => [
-        document.id,
-        {
-          ...document,
-          folderPath:
-            document.folderId &&
-            categoryFolderIds.has(document.folderId)
-              ? getFolderPath(document.folderId)
-              : "",
-        },
-      ]),
-    )
-
-    return {
-      categoryName: category.name,
-      documents: Array.from(uniqueDocuments.values()),
     }
   },
 

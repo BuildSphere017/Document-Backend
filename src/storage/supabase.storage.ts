@@ -114,18 +114,79 @@ export const storage = {
   /**
    * Download an object as a stream for memory-efficient ZIP exports.
    * This avoids buffering the entire file in application memory.
+   *
+   * The short-lived signed URL is created and fetched here on the server;
+   * it is never sent to the browser. `responseTimeoutMs` bounds the wait
+   * for the storage response to start, not the transfer itself.
    */
-  async downloadStream(path: string): Promise<Readable> {
+  async downloadStream(
+    path: string,
+    responseTimeoutMs = 30_000,
+  ): Promise<Readable> {
     const url = await this.signedUrl(path, 60 * 5)
-    const response = await fetch(url)
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), responseTimeoutMs)
+
+    let response: Response
+    try {
+      response = await fetch(url, { signal: controller.signal })
+    } catch (err) {
+      throw ApiError.internal(
+        controller.signal.aborted
+          ? "Storage did not respond in time"
+          : `Storage streaming download failed: ${(err as Error)?.message ?? err}`
+      )
+    } finally {
+      clearTimeout(timer)
+    }
 
     if (!response.ok || !response.body) {
+      // Release the connection before giving up on this object.
+      await response.body?.cancel().catch(() => {})
       throw ApiError.internal(
         `Storage streaming download failed: HTTP ${response.status}`
       )
     }
 
     return Readable.fromWeb(response.body as any)
+  },
+
+  /**
+   * Read a whole object into memory, with a time limit on the entire
+   * transfer. Used for ZIP entries small enough to hold in memory, so a
+   * failed read can be retried or skipped before anything is written.
+   */
+  async downloadBuffer(
+    path: string,
+    timeoutMs = 60_000,
+  ): Promise<Buffer> {
+    const url = await this.signedUrl(path, 60 * 5)
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+
+    try {
+      const response = await fetch(url, { signal: controller.signal })
+
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        throw ApiError.internal(
+          `Storage download failed: HTTP ${response.status}`
+        )
+      }
+
+      return Buffer.from(await response.arrayBuffer())
+    } catch (err) {
+      if (err instanceof ApiError) throw err
+      throw ApiError.internal(
+        controller.signal.aborted
+          ? "Storage did not respond in time"
+          : `Storage download failed: ${(err as Error)?.message ?? err}`
+      )
+    } finally {
+      clearTimeout(timer)
+    }
   },
 
   /** Remove objects from Supabase Storage. */

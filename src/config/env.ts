@@ -74,6 +74,43 @@ export const env = {
       process.env.BULK_UPLOAD_MAX_FILES ?? 10
     ),
 
+  /** Max documents in one "Download as ZIP" request. */
+  zipMaxFiles:
+    Number(
+      process.env.ZIP_MAX_FILES ?? 500
+    ),
+
+  /** Max combined size (MB, before compression) of one ZIP download. */
+  zipMaxTotalMb:
+    Number(
+      process.env.ZIP_MAX_TOTAL_MB ?? 1024
+    ),
+
+  /**
+   * Files up to this size (MB) are read completely, with one retry, before
+   * being added to a ZIP, so a storage hiccup skips just that file.
+   * Larger files are streamed (a failure mid-file aborts the download).
+   */
+  zipBufferMaxMb:
+    Number(
+      process.env.ZIP_BUFFER_MAX_MB ?? 50
+    ),
+
+  /**
+   * Public origin of this API (e.g. https://makphalt-dms.onrender.com).
+   * ZIP download links point here directly so large downloads don't pass
+   * through the web host's proxy. Render sets RENDER_EXTERNAL_URL itself.
+   * Empty → links are relative to the web app's API base URL.
+   */
+  publicApiUrl:
+    (
+      process.env.PUBLIC_API_URL ??
+      process.env.RENDER_EXTERNAL_URL ??
+      ""
+    )
+      .trim()
+      .replace(/\/+$/, ""),
+
   supabase: {
     url:
       process.env.SUPABASE_URL ?? "",

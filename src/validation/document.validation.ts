@@ -72,5 +72,48 @@ export const setTagsSchema = z.object({
   tags: z.array(z.string().trim().min(1).max(50)).max(30),
 })
 
+const optionalId = z.string().trim().min(1).max(64).optional()
+
+/**
+ * POST /documents/download-zip
+ * Either an explicit selection ({ documentIds }) or the same filters the
+ * documents list uses ({ filter }) — e.g. a whole category or folder.
+ */
+export const downloadZipSchema = z
+  .object({
+    documentIds: z
+      .array(z.string().trim().min(1).max(64))
+      .min(1, "Select at least one document")
+      // Hard ceiling on the request body; the configurable ZIP_MAX_FILES
+      // limit (with a friendlier message) is applied in the service.
+      .max(5000)
+      .optional(),
+    filter: z
+      .object({
+        q: z.string().trim().max(200).optional(),
+        categoryId: optionalId,
+        folderId: optionalId,
+        /** With folderId: also include sub-folders, keeping their structure. */
+        includeSubfolders: z.boolean().optional(),
+        tagId: optionalId,
+        pinned: z.boolean().optional(),
+        fileType: z
+          .enum(["PDF", "DOCX", "XLSX", "PPT", "IMAGE", "VIDEO", "ZIP", "OTHER"])
+          .optional(),
+        status: z.enum(["PROCESSING", "READY", "FAILED"]).optional(),
+        docKind: z
+          .enum(["PO", "INVOICE", "TDS", "APPROVAL", "QUOTATION", "LETTER", "OTHER"])
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.documentIds) !== Boolean(v.filter), {
+    message: "Send either documentIds or filter",
+  })
+
 export type UploadDocumentInput = z.infer<typeof uploadDocumentSchema>
 export type ListDocumentsInput = z.infer<typeof listDocumentsSchema>
+export type DownloadZipInput = z.infer<typeof downloadZipSchema>
+export type DocumentFilterInput = NonNullable<DownloadZipInput["filter"]>
