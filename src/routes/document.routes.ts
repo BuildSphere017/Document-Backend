@@ -70,6 +70,18 @@ router.post(
   asyncHandler(documentController.share),
 )
 
+// Active share links of a document (ADMIN: all; others: their own)
+router.get(
+  "/:id/shares",
+  asyncHandler(documentController.listShares),
+)
+
+// Revoke a share link — its creator or an ADMIN
+router.post(
+  "/:id/shares/:shareId/revoke",
+  asyncHandler(documentController.revokeShare),
+)
+
 // Version history — any user with view access to the document
 router.get(
   "/:id/versions",
@@ -88,7 +100,7 @@ router.post(
   asyncHandler(documentController.revertVersion),
 )
 
-// ADMIN + CRM department: upload
+// ADMIN only: upload
 router.post(
   "/",
   authorizeDocumentUpload,
@@ -97,7 +109,7 @@ router.post(
   asyncHandler(documentController.upload),
 )
 
-// ADMIN + CRM department: bulk upload
+// ADMIN only: bulk upload
 router.post(
   "/bulk",
   authorizeDocumentUpload,

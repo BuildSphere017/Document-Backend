@@ -173,17 +173,8 @@ export function authorize(...roles: Role[]) {
 }
 
 /**
- * Allows document upload for:
- *
- * ADMIN
- * OR
- * Users whose department is CRM
- *
- * This is intentionally separate from `authorize()`
- * because CRM is a department, not a role.
- *
- * Department is admin-managed only (users cannot
- * change it from their own profile).
+ * Document upload (single, bulk and new versions by file name) is
+ * restricted to ADMIN users only.
  */
 export function authorizeDocumentUpload(
   req: Request,
@@ -194,16 +185,9 @@ export function authorizeDocumentUpload(
     return next(ApiError.unauthorized())
   }
 
-  const isAdmin = req.user.role === "ADMIN"
-
-  const isCRM =
-    req.user.department?.trim().toUpperCase() === "CRM"
-
-  if (!isAdmin && !isCRM) {
+  if (req.user.role !== "ADMIN") {
     return next(
-      ApiError.forbidden(
-        "Only administrators and CRM users can upload documents"
-      )
+      ApiError.forbidden("Only administrators can upload documents")
     )
   }
 

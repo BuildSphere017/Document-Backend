@@ -4,6 +4,15 @@ import { folderController } from "../controllers/folder.controller.js"
 
 import { authenticate, authorize } from "../middleware/auth.middleware.js"
 
+import { validate } from "../middleware/validate.middleware.js"
+
+import {
+  createFolderSchema,
+  renameFolderSchema,
+  moveFolderSchema,
+  moveDocumentSchema,
+} from "../validation/folder.validation.js"
+
 import { asyncHandler } from "../utils/asyncHandler.js"
 
 const router = Router()
@@ -26,6 +35,7 @@ router.post(
   "/",
   authenticate,
   authorize("ADMIN"),
+  validate(createFolderSchema),
   asyncHandler(folderController.create)
 )
 
@@ -34,6 +44,7 @@ router.patch(
   "/:id",
   authenticate,
   authorize("ADMIN"),
+  validate(renameFolderSchema),
   asyncHandler(folderController.rename)
 )
 
@@ -50,6 +61,7 @@ router.patch(
   "/:id/move",
   authenticate,
   authorize("ADMIN"),
+  validate(moveFolderSchema),
   asyncHandler(folderController.move)
 )
 
@@ -58,6 +70,7 @@ router.patch(
   "/documents/:documentId/move",
   authenticate,
   authorize("ADMIN"),
+  validate(moveDocumentSchema),
   asyncHandler(folderController.moveDocument)
 )
 

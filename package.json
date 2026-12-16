@@ -15,10 +15,10 @@
     "test": "node --import tsx --test \"test/**/*.test.ts\"",
     "eval": "tsx scripts/eval/run-eval.ts",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev",
-    "prisma:deploy": "prisma migrate deploy",
+    "db:apply-sql": "node scripts/apply-sql.mjs",
     "prisma:studio": "prisma studio",
-    "db:seed": "tsx prisma/seed.ts"
+    "db:seed": "tsx prisma/seed.ts",
+    "purge:deleted": "tsx scripts/purge-deleted.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

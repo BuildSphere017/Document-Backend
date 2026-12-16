@@ -35,11 +35,11 @@ cp .env.example .env          # then fill in DATABASE_URL, JWT_SECRET, Supabase 
 # 1) Generate the Prisma client
 npm run prisma:generate
 
-# 2) Create the schema
-npm run prisma:migrate --name init
+# 2) BRAND-NEW, EMPTY database only: create the tables once
+npx prisma db push --skip-generate
 
-# 3) Enable pgvector + the HNSW index (run once)
-psql "$DATABASE_URL" -f prisma/sql/01_pgvector.sql
+# 3) Apply every prisma/sql file in order (pgvector, indexes, …)
+npm run db:apply-sql
 
 # 4) Seed the admin, default categories, and a sample sales user
 npm run db:seed
@@ -58,9 +58,48 @@ After seeding, log in with the credentials printed by the seed script
 | `npm run build` | Compile TypeScript to `dist/` |
 | `npm start` | Run the compiled server |
 | `npm run prisma:generate` | Generate the Prisma client |
-| `npm run prisma:migrate` | Create/apply a dev migration |
+| `npm run db:apply-sql` | Apply `prisma/sql/*.sql` in order (idempotent) |
+| `npm run purge:deleted` | Remove storage files of documents deleted > 30 days ago (dry run unless `--confirm`) |
 | `npm run db:seed` | Seed admin + categories + sample user |
 | `npm run prisma:studio` | Open Prisma Studio |
+
+## Database schema — read before changing the database
+
+`prisma/schema.prisma` does **not** describe the whole database. The SQL files
+in `prisma/sql/` add things Prisma cannot express: the pgvector HNSW index,
+expression and trigram indexes, the case-insensitive partial unique index on
+active folder names and the generated `searchVector` column. There is no
+`prisma/migrations` history.
+
+**Never run `prisma db push` or `prisma migrate dev` against an existing
+database** — Prisma would drop (or try to reset) everything it doesn't know
+about, silently breaking AI search and folder-name uniqueness. The only
+exception is the one-off `db push` that creates the tables in a brand-new,
+empty database (Setup step 2), immediately followed by the SQL files.
+
+The SQL files must be applied **in this order** (each is safe to re-run):
+
+| File | Adds |
+|---|---|
+| `01_pgvector.sql` | `vector` extension, HNSW index on chunk embeddings |
+| `02_hardening.sql` | `tokenVersion`, missing indexes, active-folder unique index |
+| `03_ai_feedback.sql` | `AI_FEEDBACK` activity type |
+| `03_document_fields.sql` | structured key-field columns + indexes |
+| `04_hybrid_search.sql` | `pg_trgm`, generated `searchVector`, trigram indexes |
+| `05_folder_name_ci.sql` | case-insensitive active-folder name uniqueness |
+
+`npm run db:apply-sql` runs them in that order with `prisma db execute`
+(using `DIRECT_URL`); or paste each into the Supabase SQL Editor. To change
+the schema: edit `schema.prisma` (so the client matches), write the DDL as a
+new idempotent `prisma/sql/NN_*.sql`, apply it, then `npm run prisma:generate`.
+
+## Deleted documents
+
+Deleting a document is a soft delete (`deletedAt`); its AI chunks are removed
+at once, but its files stay in Supabase Storage. There is no restore in the
+app. `npm run purge:deleted -- --days 30` lists the files of documents deleted
+more than 30 days ago; add `--confirm` to actually remove them (current file
+and all versions). Database rows are kept for the audit trail.
 
 ## Project structure
 ```
@@ -77,7 +116,10 @@ src/
 prisma/
   schema.prisma
   seed.ts
-  sql/01_pgvector.sql
+  sql/          hand-written SQL, applied in order (see "Database schema")
+scripts/
+  apply-sql.mjs       apply prisma/sql/*.sql in order
+  purge-deleted.ts    remove storage files of long-deleted documents
 ```
 
 ## Security

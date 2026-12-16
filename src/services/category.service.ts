@@ -1,16 +1,35 @@
 import { prisma } from "../config/prisma.js"
 import { ApiError } from "../utils/ApiError.js"
+import type { Role } from "@prisma/client"
+import { visibleCategoryIds, visibleDocumentWhere } from "./access.js"
 import type { CreateCategoryInput, UpdateCategoryInput } from "../validation/category.validation.js"
 
 const slugify = (s: string) =>
   s.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
 
 export const categoryService = {
-  async list(includeArchived = false) {
+  /**
+   * Categories for dropdowns / the categories page. documentCount only
+   * counts documents the user may view; archived categories are only
+   * listed for ADMIN / MANAGER (who manage them).
+   */
+  async list(user: { id: string; role: Role }, includeArchived = false) {
+    const canSeeArchived = user.role === "ADMIN" || user.role === "MANAGER"
+    const allowed = await visibleCategoryIds(user.id, user.role)
+
     const categories = await prisma.category.findMany({
-      where: { deletedAt: null, ...(includeArchived ? {} : { archived: false }) },
+      where: {
+        deletedAt: null,
+        ...(includeArchived && canSeeArchived ? {} : { archived: false }),
+      },
       orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
-      include: { _count: { select: { documents: { where: { deletedAt: null } } } } },
+      include: {
+        _count: {
+          select: {
+            documents: { where: { deletedAt: null, ...visibleDocumentWhere(allowed) } },
+          },
+        },
+      },
     })
     return categories.map((c) => ({ ...c, documentCount: c._count.documents }))
   },

@@ -1,6 +1,7 @@
 import type { FileType } from "@prisma/client"
 import { getAIProvider } from "./ai.provider.js"
 import { env } from "../config/env.js"
+import { envMs, withTimeout } from "./timeout.js"
 import {
   groupItemsIntoRows,
   htmlToTextWithTables,
@@ -26,14 +27,36 @@ import {
  * IMAGE:
  *   Gemini Vision first, Tesseract fallback.
  */
+/**
+ * Thrown when a file could not be read (corrupt file, OCR engines failed…),
+ * as opposed to a file that genuinely contains no text (which returns "").
+ */
+export class ExtractionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "ExtractionError"
+  }
+}
+
+export interface ExtractOptions {
+  /** Stop OCR between pages once aborted (pipeline job timeout). */
+  signal?: AbortSignal
+}
+
+/**
+ * Returns "" only when the file genuinely has no text. Real extraction
+ * failures throw an ExtractionError so the pipeline can mark the document
+ * FAILED instead of a misleading READY-with-no-text.
+ */
 export async function extractText(
   buffer: Buffer,
   fileType: FileType,
-  mimeType: string
+  mimeType: string,
+  options: ExtractOptions = {}
 ): Promise<string> {
   try {
     if (fileType === "PDF") {
-      return await extractFromPdf(buffer)
+      return await extractFromPdf(buffer, options)
     }
 
     if (fileType === "DOCX") {
@@ -64,9 +87,17 @@ export async function extractText(
       )
     }
   } catch (err) {
+    const message = (err as Error)?.message ?? String(err)
+
     console.error(
       `[extract] failed for ${fileType}:`,
-      (err as Error).message
+      message
+    )
+
+    if (err instanceof ExtractionError) throw err
+
+    throw new ExtractionError(
+      `Text extraction failed (${fileType}): ${message}`.slice(0, 500)
     )
   }
 
@@ -81,9 +112,12 @@ export async function extractText(
  * normal extraction produces little/no text.
  */
 async function extractFromPdf(
-  buffer: Buffer
+  buffer: Buffer,
+  options: ExtractOptions = {}
 ): Promise<string> {
   let parsedText = ""
+  let pageCount: number | undefined
+  let parseError: string | null = null
 
   try {
     const pdfParse =
@@ -97,21 +131,27 @@ async function extractFromPdf(
         data.text ?? ""
       )
 
+    pageCount =
+      Number(data.numpages) > 0 ? Number(data.numpages) : undefined
+
     console.log(
       `[extract:pdf] normal extraction: ${parsedText.length} chars, ${data.numpages ?? "?"} pages`
     )
   } catch (err) {
+    parseError = (err as Error)?.message ?? String(err)
+
     console.error(
       "[extract:pdf] pdf-parse failed:",
-      (err as Error).message
+      parseError
     )
   }
 
   /*
-   * Normal text-based PDF.
+   * Normal text-based PDF (enough text per page; a scanned PDF with a
+   * text cover page or stamp falls through to OCR).
    */
   if (
-    hasUsefulText(parsedText)
+    hasUsefulText(parsedText, pageCount)
   ) {
     /*
      * Text PDF: if it contains tables, prefer a layout-aware
@@ -151,32 +191,40 @@ async function extractFromPdf(
     "[extract:pdf] little/no text detected - trying PDF OCR"
   )
 
+  let ocrText = ""
+
   try {
-    const ocrText =
+    ocrText =
       await extractPdfWithOcr(
-        buffer
+        buffer,
+        options
       )
 
-    if (
-      hasUsefulText(ocrText)
-    ) {
-      console.log(
-        `[extract:pdf] OCR extracted ${ocrText.length} chars`
-      )
-
-      return ocrText
-    }
+    console.log(
+      `[extract:pdf] OCR extracted ${ocrText.length} chars`
+    )
   } catch (err) {
+    const ocrError = (err as Error)?.message ?? String(err)
+
     console.error(
       "[extract:pdf] OCR failed:",
-      (err as Error).message
+      ocrError
     )
+
+    // Nothing at all could be read: that's a failure, not an empty file.
+    if (!parsedText) {
+      throw new ExtractionError(
+        `PDF could not be read${parseError ? ` (parser: ${parseError})` : ""}; OCR failed: ${ocrError}`.slice(0, 500)
+      )
+    }
   }
 
   /*
-   * Keep whatever normal extraction found.
+   * Keep whichever of OCR / normal extraction found more text.
    */
-  return parsedText
+  return ocrText.length > parsedText.length
+    ? ocrText
+    : parsedText
 }
 
 /** Max pages read for layout (table) extraction of text PDFs. */
@@ -202,13 +250,14 @@ async function extractPdfLayout(
       useSystemFonts: true,
     })
 
-  const pdf =
-    await loadingTask.promise
-
   const pages: string[] = []
   let hasTable = false
 
   try {
+    // Inside the try: a corrupt PDF rejects here and must still be destroyed.
+    const pdf =
+      await loadingTask.promise
+
     const pageLimit =
       Math.min(pdf.numPages, PDF_LAYOUT_MAX_PAGES)
 
@@ -257,10 +306,19 @@ async function extractPdfLayout(
 }
 
 /**
- * Check whether extracted text is actually useful.
+ * Average letters/digits per page below which a PDF is treated as scanned
+ * (e.g. a scanned PDF whose only text layer is a cover page or a stamp).
  */
-function hasUsefulText(
-  text: string
+export const MIN_USEFUL_CHARS_PER_PAGE = 200
+
+/**
+ * Check whether extracted text is actually useful. With `pageCount`, the
+ * text must also average at least MIN_USEFUL_CHARS_PER_PAGE letters/digits
+ * per page.
+ */
+export function hasUsefulText(
+  text: string,
+  pageCount?: number
 ): boolean {
   const clean =
     cleanExtractedText(text)
@@ -277,7 +335,59 @@ function hasUsefulText(
       ""
     )
 
-  return meaningful.length >= 50
+  if (meaningful.length < 50) {
+    return false
+  }
+
+  if (pageCount && pageCount > 0) {
+    return meaningful.length / pageCount >= MIN_USEFUL_CHARS_PER_PAGE
+  }
+
+  return true
+}
+
+/** Max time for one Tesseract page (tesseract.js has no timeout of its own). */
+const OCR_PAGE_TIMEOUT_MS = envMs("OCR_PAGE_TIMEOUT_MS", 90_000)
+
+/** Total OCR time budget per document; remaining pages are skipped. */
+const OCR_TOTAL_TIMEOUT_MS = envMs("OCR_TOTAL_TIMEOUT_MS", 6 * 60_000)
+
+/** Largest rendered page edge (pixels) for OCR. */
+const OCR_MAX_RENDER_PX = 3000
+
+/** Preferred render scale (more detail for OCR). */
+const OCR_RENDER_SCALE = 2
+
+/**
+ * Render scale for a page of `width` x `height` (at scale 1): the preferred
+ * scale, reduced so neither edge exceeds `maxPx`. Always positive.
+ */
+export function ocrRenderScale(
+  width: number,
+  height: number,
+  preferred = OCR_RENDER_SCALE,
+  maxPx = OCR_MAX_RENDER_PX
+): number {
+  let scale = preferred
+
+  if (Number.isFinite(width) && width > 0) {
+    scale = Math.min(scale, maxPx / width)
+  }
+
+  if (Number.isFinite(height) && height > 0) {
+    scale = Math.min(scale, maxPx / height)
+  }
+
+  return Number.isFinite(scale) && scale > 0 ? scale : 1
+}
+
+/** Canvas size for a viewport: at least 1px, at most `maxPx` per edge. */
+export function canvasSize(
+  value: number,
+  maxPx = OCR_MAX_RENDER_PX
+): number {
+  const size = Math.ceil(Number.isFinite(value) ? value : 1)
+  return Math.min(maxPx, Math.max(1, size))
 }
 
 /**
@@ -290,11 +400,33 @@ class OcrSession {
   async recognize(buffer: Buffer): Promise<string> {
     if (!this.worker) {
       const { createWorker } = await import("tesseract.js")
-      this.worker = await createWorker("eng")
+      const starting = createWorker("eng")
+      this.worker = await withTimeout(
+        starting,
+        OCR_PAGE_TIMEOUT_MS,
+        "Tesseract worker start timed out",
+        // Don't leak the worker if it starts after we gave up on it.
+        () => {
+          starting.then((w: any) => w.terminate()).catch(() => {})
+        }
+      )
     }
 
-    const result = await this.worker.recognize(buffer)
-    return result.data.text ?? ""
+    const worker = this.worker
+
+    try {
+      const result = await withTimeout(
+        worker.recognize(buffer) as Promise<any>,
+        OCR_PAGE_TIMEOUT_MS,
+        `Tesseract timed out after ${OCR_PAGE_TIMEOUT_MS}ms`
+      )
+      return result?.data?.text ?? ""
+    } catch (err) {
+      // A timed-out / crashed worker can't be reused: kill it; the next
+      // page starts a fresh one.
+      if (this.worker === worker) await this.terminate()
+      throw err
+    }
   }
 
   async terminate(): Promise<void> {
@@ -310,10 +442,13 @@ class OcrSession {
  *
  * Each page is rendered to PNG and then
  * passed through the existing image OCR.
- * Only the first OCR_MAX_PAGES pages are processed.
+ * Only the first OCR_MAX_PAGES pages are processed, within a total time
+ * budget (OCR_TOTAL_TIMEOUT_MS). Throws when every attempted page failed
+ * (OCR engines down), so the document is marked FAILED rather than empty.
  */
 async function extractPdfWithOcr(
-  buffer: Buffer
+  buffer: Buffer,
+  options: ExtractOptions = {}
 ): Promise<string> {
   const pdfjsLib =
     await import(
@@ -326,128 +461,168 @@ async function extractPdfWithOcr(
       useSystemFonts: true,
     })
 
-  const pdf =
-    await loadingTask.promise
-
-  const pageLimit = Math.max(
-    1,
-    Math.min(pdf.numPages, env.ocrMaxPages)
-  )
-
-  console.log(
-    `[extract:pdf-ocr] rendering ${pageLimit} of ${pdf.numPages} pages`
-  )
-
-  if (pageLimit < pdf.numPages) {
-    console.warn(
-      `[extract:pdf-ocr] OCR limited to first ${pageLimit} pages (OCR_MAX_PAGES)`
-    )
-  }
-
   const pageTexts: string[] = []
-
-  /*
-   * Load canvas once instead of once per page.
-   */
-  const canvasModule =
-    await import("canvas")
-
   const ocr = new OcrSession()
+  const started = Date.now()
+
+  let attempted = 0
+  let failed = 0
+  let lastError = ""
 
   try {
-  for (
-    let pageNumber = 1;
-    pageNumber <= pageLimit;
-    pageNumber++
-  ) {
-    let page: any = null
+    // Inside the try so loadingTask.destroy() always runs.
+    const pdf =
+      await loadingTask.promise
 
-    try {
-      page =
-        await pdf.getPage(
-          pageNumber
-        )
+    const pageLimit = Math.max(
+      1,
+      Math.min(pdf.numPages, env.ocrMaxPages)
+    )
 
-      /*
-       * Higher scale gives OCR more detail.
-       */
-      const scale = 2
+    console.log(
+      `[extract:pdf-ocr] rendering ${pageLimit} of ${pdf.numPages} pages`
+    )
 
-      const viewport =
-        page.getViewport({
-          scale,
-        })
-
-      const canvas =
-        canvasModule.createCanvas(
-          Math.ceil(
-            viewport.width
-          ),
-          Math.ceil(
-            viewport.height
-          )
-        )
-
-      const context =
-        canvas.getContext("2d")
-
-      /*
-       * pdfjs-dist version currently
-       * installed in your project requires
-       * the "canvas" property as well.
-       */
-      const renderContext: any = {
-        canvasContext: context,
-        viewport,
-        canvas,
-      }
-
-      await page.render(
-        renderContext
-      ).promise
-
-      const imageBuffer =
-        canvas.toBuffer(
-          "image/png"
-        )
-
-      const pageText =
-        await extractFromImage(
-          imageBuffer,
-          "image/png",
-          ocr
-        )
-
-      const cleanPageText =
-        cleanExtractedText(
-          pageText
-        )
-
-      if (
-        cleanPageText
-      ) {
-        pageTexts.push(
-          `Page ${pageNumber}\n${cleanPageText}`
-        )
-      }
-
-      console.log(
-        `[extract:pdf-ocr] page ${pageNumber}/${pdf.numPages}: ${cleanPageText.length} chars`
+    if (pageLimit < pdf.numPages) {
+      console.warn(
+        `[extract:pdf-ocr] OCR limited to first ${pageLimit} pages (OCR_MAX_PAGES)`
       )
-    } catch (err) {
-      console.error(
-        `[extract:pdf-ocr] page ${pageNumber} failed:`,
-        (err as Error).message
-      )
-    } finally {
-      // Free page resources before rendering the next one.
-      page?.cleanup?.()
     }
-  }
+
+    /*
+     * Load canvas once instead of once per page.
+     */
+    const canvasModule =
+      await import("canvas")
+
+    for (
+      let pageNumber = 1;
+      pageNumber <= pageLimit;
+      pageNumber++
+    ) {
+      if (options.signal?.aborted) {
+        throw new ExtractionError("OCR cancelled (job time limit reached)")
+      }
+
+      if (Date.now() - started > OCR_TOTAL_TIMEOUT_MS) {
+        console.warn(
+          `[extract:pdf-ocr] OCR time budget (${OCR_TOTAL_TIMEOUT_MS}ms) used up; skipping pages ${pageNumber}-${pageLimit}`
+        )
+        break
+      }
+
+      let page: any = null
+      let canvas: any = null
+      attempted++
+
+      try {
+        page =
+          await pdf.getPage(
+            pageNumber
+          )
+
+        /*
+         * Higher scale gives OCR more detail, but huge pages (posters,
+         * drawings) are capped so the canvas stays a sane size.
+         */
+        const base =
+          page.getViewport({ scale: 1 })
+
+        const viewport =
+          page.getViewport({
+            scale: ocrRenderScale(base.width, base.height),
+          })
+
+        canvas =
+          canvasModule.createCanvas(
+            canvasSize(viewport.width),
+            canvasSize(viewport.height)
+          )
+
+        const context =
+          canvas.getContext("2d")
+
+        /*
+         * pdfjs-dist version currently
+         * installed in your project requires
+         * the "canvas" property as well.
+         */
+        const renderContext: any = {
+          canvasContext: context,
+          viewport,
+          canvas,
+        }
+
+        await page.render(
+          renderContext
+        ).promise
+
+        const imageBuffer =
+          canvas.toBuffer(
+            "image/png"
+          )
+
+        // Release the pixel buffer before the (slow) OCR call.
+        canvas.width = 0
+        canvas.height = 0
+        canvas = null
+
+        const pageText =
+          await extractFromImage(
+            imageBuffer,
+            "image/png",
+            ocr
+          )
+
+        const cleanPageText =
+          cleanExtractedText(
+            pageText
+          )
+
+        if (
+          cleanPageText
+        ) {
+          pageTexts.push(
+            `Page ${pageNumber}\n${cleanPageText}`
+          )
+        }
+
+        console.log(
+          `[extract:pdf-ocr] page ${pageNumber}/${pdf.numPages}: ${cleanPageText.length} chars`
+        )
+      } catch (err) {
+        failed++
+        lastError = (err as Error)?.message ?? String(err)
+
+        console.error(
+          `[extract:pdf-ocr] page ${pageNumber} failed:`,
+          lastError
+        )
+      } finally {
+        if (canvas) {
+          canvas.width = 0
+          canvas.height = 0
+        }
+        // Free page resources before rendering the next one.
+        page?.cleanup?.()
+      }
+    }
   } finally {
     await ocr.terminate()
     // Releases the document and its worker resources.
     await loadingTask.destroy().catch(() => {})
+  }
+
+  if (attempted > 0 && failed === attempted) {
+    throw new ExtractionError(
+      `OCR failed for all ${attempted} page(s): ${lastError}`.slice(0, 500)
+    )
+  }
+
+  if (failed > 0) {
+    console.warn(
+      `[extract:pdf-ocr] ${failed}/${attempted} page(s) could not be read`
+    )
   }
 
   return cleanExtractedText(
@@ -690,6 +865,10 @@ async function extractFromImage(
   const provider =
     getAIProvider()
 
+  /** Vision answered (possibly "no text"): an empty result is then genuine. */
+  let visionAnswered = false
+  let visionError = ""
+
   /*
    * 1. Gemini Vision
    */
@@ -727,13 +906,17 @@ async function extractFromImage(
         return clean
       }
 
+      visionAnswered = true
+
       console.log(
         "[extract:image] Gemini Vision returned no text - trying Tesseract"
       )
     } catch (err) {
+      visionError = (err as Error)?.message ?? String(err)
+
       console.error(
         "[extract:image] Gemini Vision failed:",
-        (err as Error).message
+        visionError
       )
     }
   }
@@ -755,12 +938,20 @@ async function extractFromImage(
 
     return text
   } catch (err) {
+    const tesseractError = (err as Error)?.message ?? String(err)
+
     console.error(
       "[extract:image] Tesseract failed:",
-      (err as Error).message
+      tesseractError
     )
 
-    return ""
+    // Vision saw no text: trust that. Otherwise nothing could read the
+    // image — a failure, not an empty document.
+    if (visionAnswered) return ""
+
+    throw new ExtractionError(
+      `Image OCR failed (${visionError ? `Vision: ${visionError}; ` : ""}Tesseract: ${tesseractError})`.slice(0, 500)
+    )
   } finally {
     // Only terminate workers we created here; shared ones are owned by the caller.
     if (!sharedOcr) await ocr.terminate()

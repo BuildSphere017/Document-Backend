@@ -1,4 +1,17 @@
 import { prisma } from "../config/prisma.js"
+import { dayLabel, istWindowStart, lastIstDayKeys } from "../utils/time.js"
+
+/** Only what the analytics lists show — never extractedText / summary. */
+const docRowSelect = {
+  id: true,
+  title: true,
+  viewCount: true,
+  downloadCount: true,
+  createdAt: true,
+  category: { select: { name: true } },
+} as const
+
+const TREND_DAYS = 14
 
 const PALETTE = ["#2563EB", "#F97316", "#10B981", "#8B5CF6", "#0EA5E9", "#EF4444", "#EAB308", "#EC4899"]
 
@@ -18,18 +31,18 @@ export const analyticsService = {
       prisma.document.aggregate({ where: { deletedAt: null }, _sum: { size: true } }),
       prisma.document.findMany({
         where: { deletedAt: null }, orderBy: { viewCount: "desc" }, take: 8,
-        include: { category: true },
+        select: docRowSelect,
       }),
       prisma.document.findMany({
         where: { deletedAt: null }, orderBy: { downloadCount: "desc" }, take: 8,
-        include: { category: true },
+        select: docRowSelect,
       }),
       prisma.document.groupBy({ by: ["categoryId"], where: { deletedAt: null }, _count: { _all: true } }),
       prisma.category.findMany({ where: { deletedAt: null } }),
       prisma.activityLog.groupBy({ by: ["action"], _count: { _all: true }, where: { createdAt: { gte: since30 } } }),
       prisma.document.findMany({
         where: { deletedAt: null, downloadCount: 0, viewCount: 0 },
-        orderBy: { createdAt: "asc" }, take: 8, include: { category: true },
+        orderBy: { createdAt: "asc" }, take: 8, select: docRowSelect,
       }),
       prisma.document.groupBy({ by: ["uploadedById"], where: { deletedAt: null }, _count: { _all: true } }),
     ])
@@ -44,28 +57,32 @@ export const analyticsService = {
       }))
       .sort((a, b) => b.value - a.value)
 
-    // activity over last 14 days
-    const logs = await prisma.activityLog.findMany({
-      where: { createdAt: { gte: new Date(now.getTime() - 14 * 24 * 3600 * 1000) } },
-      select: { action: true, createdAt: true },
+    // Activity over the last 14 days, bucketed by India-time calendar day
+    // in the database (no need to load every log row). "createdAt" is a
+    // UTC timestamp without zone, hence the UTC -> Asia/Kolkata conversion.
+    const trendRows = await prisma.$queryRaw<
+      { day: string; uploads: bigint; downloads: bigint; ai: bigint }[]
+    >`
+      SELECT
+        to_char(date_trunc('day', "createdAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata'), 'YYYY-MM-DD') AS day,
+        COUNT(*) FILTER (WHERE action = 'UPLOAD')    AS uploads,
+        COUNT(*) FILTER (WHERE action = 'DOWNLOAD')  AS downloads,
+        COUNT(*) FILTER (WHERE action = 'AI_SEARCH') AS ai
+      FROM "ActivityLog"
+      WHERE "createdAt" >= ${istWindowStart(TREND_DAYS, now)}
+        AND action IN ('UPLOAD', 'DOWNLOAD', 'AI_SEARCH')
+      GROUP BY 1
+    `
+    const byDay = new Map(trendRows.map((r) => [r.day, r]))
+    const activityTrend = lastIstDayKeys(TREND_DAYS, now).map((key) => {
+      const r = byDay.get(key)
+      return {
+        date: dayLabel(key),
+        uploads: Number(r?.uploads ?? 0),
+        downloads: Number(r?.downloads ?? 0),
+        ai: Number(r?.ai ?? 0),
+      }
     })
-    const byDay = new Map<string, { uploads: number; downloads: number; ai: number }>()
-    for (let i = 13; i >= 0; i--) {
-      const d = new Date(now.getTime() - i * 24 * 3600 * 1000)
-      byDay.set(d.toISOString().slice(0, 10), { uploads: 0, downloads: 0, ai: 0 })
-    }
-    for (const l of logs) {
-      const key = l.createdAt.toISOString().slice(0, 10)
-      const row = byDay.get(key)
-      if (!row) continue
-      if (l.action === "UPLOAD") row.uploads++
-      else if (l.action === "DOWNLOAD") row.downloads++
-      else if (l.action === "AI_SEARCH") row.ai++
-    }
-    const activityTrend = [...byDay.entries()].map(([date, v]) => ({
-      date: new Date(date).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
-      ...v,
-    }))
 
     // resolve uploader names
     const uploaderIds = topUploaders.map((u) => u.uploadedById)

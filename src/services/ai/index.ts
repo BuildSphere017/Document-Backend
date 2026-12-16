@@ -7,6 +7,7 @@ import { logSnippet } from "./shared.js"
 import type { ChunkHit } from "./shared.js"
 import { isFetchRequest, extractQueryIntent, satisfiesQueryIntent } from "./intent.js"
 import { retrieve, chunksForDocs, retrieveWithinDocs } from "./retrieval.js"
+import { visibleCategoryIds } from "../access.js"
 import { keywordMatch } from "./keyword.js"
 import { isStrongDocumentMatch, dedupeChunks, dedupeByDoc, makeAIResults } from "./ranking.js"
 import { buildContext } from "./prompt.js"
@@ -88,18 +89,26 @@ function handleProviderError(
  */
 export async function rankedSearch(query: string, userId: string, role: Role, limit = 10) {
   // Hinglish / Hindi filler removed, domain words mapped, Devanagari translated.
-  const searchText = await retrievalQuery(query)
+  // Permissions are looked up once and shared by every retriever.
+  const [searchText, allowed] = await Promise.all([
+    retrievalQuery(query),
+    visibleCategoryIds(userId, role),
+  ])
 
-  // Keyword match first: its documents become one of the fused lists.
-  const keywordDocs = await keywordMatch(searchText, userId, role)
-  const keywordHits = await keywordDocsToHits(searchText, userId, role, keywordDocs)
+  // Keyword match feeds one of the fused lists; the other retrievers run
+  // in parallel with it.
+  const keywordDocsPromise = keywordMatch(searchText, userId, role, allowed)
+  const keywordHitsPromise = keywordDocsPromise.then((docs) =>
+    keywordDocsToHits(searchText, userId, role, docs, 8, allowed)
+  )
 
   const { hits, semanticHits } = await hybridRetrieve(searchText, userId, role, {
-    keywordHits,
+    keywordHits: keywordHitsPromise,
     limit: 30,
+    allowed,
   })
 
-  return makeAIResults(hits, semanticHits, keywordDocs, limit)
+  return makeAIResults(hits, semanticHits, await keywordDocsPromise, limit)
 }
 
 export const aiService = {
@@ -160,7 +169,9 @@ export const aiService = {
     role: Role,
     actorName: string,
     documentId?: string,
-    history?: ChatTurn[]
+    history?: ChatTurn[],
+    /** Client disconnect: stops the rewrite / translate / rerank LLM calls. */
+    signal?: AbortSignal
   ): Promise<PreparedChat> {
     if (!question.trim()) {
       throw ApiError.badRequest(
@@ -173,14 +184,21 @@ export const aiService = {
      * query for retrieval. The original question still goes to the answer.
      */
     const recent = recentHistory(history)
-    const searchQuery = await standaloneQuery(question, recent)
+
+    // Permissions are looked up once and shared by every retriever.
+    const [searchQuery, allowed] = await Promise.all([
+      standaloneQuery(question, recent, signal),
+      visibleCategoryIds(userId, role),
+    ])
+    signal?.throwIfAborted()
 
     /*
      * Hinglish / Hindi: drop filler words, map domain terms and translate
      * Devanagari for retrieval only. Fetch detection and reranking keep the
      * user's own wording, and the answer stays in the user's language.
      */
-    const retrievalText = await retrievalQuery(searchQuery)
+    const retrievalText = await retrievalQuery(searchQuery, signal)
+    signal?.throwIfAborted()
 
     const fetchMode =
       isFetchRequest(
@@ -197,10 +215,11 @@ export const aiService = {
      * Keyword match (scoped to one document when asked about it;
      * permission checks still apply inside).
      */
-    const keywordDocs = await keywordMatch(
+    const keywordDocsPromise = keywordMatch(
       retrievalText,
       userId,
-      role
+      role,
+      allowed
     ).then((docs) =>
       documentId ? docs.filter((doc) => doc.id === documentId) : docs
     )
@@ -209,12 +228,17 @@ export const aiService = {
      * DOCUMENT / FILE REQUEST
      */
     if (fetchMode) {
-      const semanticHits = await retrieve(
-        retrievalText,
-        userId,
-        role,
-        24
-      )
+      // Independent: keyword match and vector search run in parallel.
+      const [keywordDocs, semanticHits] = await Promise.all([
+        keywordDocsPromise,
+        retrieve(
+          retrievalText,
+          userId,
+          role,
+          24,
+          allowed
+        ),
+      ])
 
       const queryIntent =
         extractQueryIntent(retrievalText)
@@ -295,7 +319,8 @@ export const aiService = {
           userId,
           role,
           selectedIds,
-          24
+          24,
+          allowed
         )
 
       /*
@@ -464,11 +489,17 @@ export const aiService = {
      * Hybrid retrieval: vector + keyword + full-text + fuzzy title,
      * fused with Reciprocal Rank Fusion (see hybrid.ts).
      */
-    const keywordHits = await keywordDocsToHits(
-      retrievalText,
-      userId,
-      role,
-      keywordDocs
+    // Keyword hits are only needed for fusion: the other retrievers start
+    // in parallel with keyword matching.
+    const keywordHitsPromise = keywordDocsPromise.then((docs) =>
+      keywordDocsToHits(
+        retrievalText,
+        userId,
+        role,
+        docs,
+        8,
+        allowed
+      )
     )
 
     const { hits: fusedHits, semanticHits } = await hybridRetrieve(
@@ -476,19 +507,24 @@ export const aiService = {
       userId,
       role,
       {
-        keywordHits,
+        keywordHits: keywordHitsPromise,
         documentIds: documentId ? [documentId] : undefined,
         limit: 30,
+        allowed,
       }
     )
+
+    const keywordDocs = await keywordDocsPromise
+    signal?.throwIfAborted()
 
     /*
      * Second stage: the LLM keeps the passages that actually answer
      * the question (skipped when disabled or on failure).
      */
     const relevantHits = dedupeChunks(
-      await rerankHits(searchQuery, fusedHits, 10)
+      await rerankHits(searchQuery, fusedHits, 10, signal)
     )
+    signal?.throwIfAborted()
 
     if (
       relevantHits.length === 0
@@ -625,9 +661,11 @@ ${question}
     role: Role,
     actorName: string,
     documentId?: string,
-    history?: ChatTurn[]
+    history?: ChatTurn[],
+    /** Optional: abort the helper LLM calls when the client disconnects. */
+    signal?: AbortSignal
   ): Promise<ChatAnswer> {
-    const prepared = await aiService.prepareChat(question, userId, role, actorName, documentId, history)
+    const prepared = await aiService.prepareChat(question, userId, role, actorName, documentId, history, signal)
     if (prepared.kind === "final") return withoutKind(prepared)
 
     let raw: string
@@ -662,7 +700,14 @@ ${question}
     signal?: AbortSignal,
     history?: ChatTurn[]
   ): Promise<void> {
-    const prepared = await aiService.prepareChat(question, userId, role, actorName, documentId, history)
+    let prepared: PreparedChat
+    try {
+      prepared = await aiService.prepareChat(question, userId, role, actorName, documentId, history, signal)
+    } catch (error) {
+      // Client went away mid-retrieval: nothing to report.
+      if (signal?.aborted) return
+      throw error
+    }
     if (signal?.aborted) return
 
     emit({ type: "sources", citations: prepared.citations, results: prepared.results })
@@ -675,7 +720,10 @@ ${question}
 
     const provider = getAIProvider()
     const splitter = new FollowupStreamSplitter()
+    /** Some answer text already reached the client (or the splitter). */
+    let partial = false
     const onDelta = (text: string) => {
+      if (text) partial = true
       const visible = splitter.push(text)
       if (visible) emit({ type: "delta", text: visible })
     }
@@ -688,6 +736,15 @@ ${question}
       }
     } catch (error: any) {
       if (signal?.aborted) return
+
+      // Part of the answer was already streamed: appending the "documents
+      // found" fallback would glue two answers together. End the stream with
+      // the protocol's error event instead (the controller writes it).
+      if (partial) {
+        console.error("[ai:chat] stream interrupted:", error?.message ?? String(error))
+        throw new ApiError(502, "The answer was interrupted. Please try again.")
+      }
+
       const fallback = handleProviderError(error, prepared)
       emit({ type: "delta", text: fallback.answer })
       emit({ type: "done", answer: fallback.answer })

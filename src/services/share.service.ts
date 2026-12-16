@@ -4,6 +4,12 @@ import { env } from "../config/env.js"
 import { storage } from "../storage/supabase.storage.js"
 import { ApiError } from "../utils/ApiError.js"
 import { activityService } from "./activity.service.js"
+import type { Role } from "@prisma/client"
+import {
+  canViewCategory,
+  getViewableDocument,
+  visibleCategoryIds,
+} from "./access.js"
 
 /** Signed file URLs handed out through a share link expire quickly. */
 const SHARE_URL_TTL_SECONDS = 5 * 60
@@ -38,8 +44,12 @@ async function loadActiveShare(token: string) {
           mimeType: true,
           size: true,
           storagePath: true,
+          categoryId: true,
           deletedAt: true,
         },
+      },
+      createdBy: {
+        select: { id: true, role: true, status: true, deletedAt: true },
       },
     },
   })
@@ -59,10 +69,115 @@ async function loadActiveShare(token: string) {
     throw unavailable()
   }
 
+  // A link only works while its creator could still open the document:
+  // disabling / deleting the creator or removing their category access
+  // also turns their links off.
+  const creator = share.createdBy
+  if (!creator || creator.deletedAt || creator.status !== "ACTIVE") {
+    throw unavailable()
+  }
+
+  const creatorAllowed = await visibleCategoryIds(creator.id, creator.role)
+  if (!canViewCategory(creatorAllowed, share.document.categoryId)) {
+    throw unavailable()
+  }
+
   return share
 }
 
+/** Is a share link still usable at `now`? (revocation checked separately) */
+export function isShareActive(
+  share: {
+    revoked: boolean
+    expiresAt: Date | null
+    maxViews: number | null
+    viewCount: number
+  },
+  now = Date.now(),
+): boolean {
+  if (share.revoked) return false
+  if (share.expiresAt && share.expiresAt.getTime() <= now) return false
+  if (share.maxViews != null && share.viewCount >= share.maxViews) return false
+  return true
+}
+
+type Actor = { id: string; role: Role }
+
 export const shareService = {
+  /**
+   * Active share links of a document the user can view. ADMINs see every
+   * link; everyone else only the links they created.
+   */
+  async listForDocument(documentId: string, actor: Actor) {
+    await getViewableDocument(documentId, actor)
+
+    const shares = await prisma.share.findMany({
+      where: {
+        documentId,
+        revoked: false,
+        ...(actor.role === "ADMIN" ? {} : { createdById: actor.id }),
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+      orderBy: { createdAt: "desc" },
+      include: { createdBy: { select: { id: true, fullName: true } } },
+    })
+
+    return shares
+      .filter((sh) => isShareActive(sh))
+      .map((sh) => ({
+        id: sh.id,
+        url: shareLinkFor(sh.token),
+        createdAt: sh.createdAt,
+        expiresAt: sh.expiresAt,
+        maxViews: sh.maxViews,
+        viewCount: sh.viewCount,
+        passwordProtected: Boolean(sh.passwordHash),
+        createdBy: sh.createdBy,
+      }))
+  },
+
+  /** Turn a share link off. Allowed for its creator or an ADMIN. */
+  async revoke(
+    documentId: string,
+    shareId: string,
+    actor: Actor & { fullName: string },
+  ) {
+    const doc = await getViewableDocument(documentId, actor)
+
+    const share = await prisma.share.findFirst({
+      where: { id: shareId, documentId },
+      select: { id: true, createdById: true, revoked: true },
+    })
+
+    // Same 404 for "doesn't exist" and "not yours" — links of other users
+    // are not visible to non-admins.
+    if (
+      !share ||
+      (actor.role !== "ADMIN" && share.createdById !== actor.id)
+    ) {
+      throw ApiError.notFound("Share link not found")
+    }
+
+    if (!share.revoked) {
+      await prisma.share.update({
+        where: { id: share.id },
+        data: { revoked: true },
+      })
+
+      await activityService.log({
+        action: "SHARE",
+        actorName: actor.fullName,
+        userId: actor.id,
+        targetType: "document",
+        targetId: doc.id,
+        targetTitle: doc.title,
+        meta: { event: "share_revoked", shareId: share.id },
+      })
+    }
+
+    return { success: true }
+  },
+
   /** Public metadata for the share page (no file URL). */
   async getInfo(token: string) {
     const share = await loadActiveShare(token)

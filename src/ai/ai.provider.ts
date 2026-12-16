@@ -2,6 +2,7 @@ import { geminiRequestHeaders, geminiUrl } from "./gemini.js"
 import axios from "axios"
 import { env } from "../config/env.js"
 import { createNdjsonParser, createSseParser } from "../services/ai/stream.js"
+import { retryAsync } from "./retry.js"
 
 /** Vector size of DocumentChunk.embedding (see prisma/schema.prisma). */
 export const EMBEDDING_DIMENSIONS = 768
@@ -51,42 +52,19 @@ function toProviderError(err: any): AIProviderError {
 }
 
 /**
- * Retry only temporary provider errors.
+ * Retry only temporary provider errors (network errors, 408/429/5xx) with
+ * exponential backoff + jitter, honouring Retry-After (see retry.ts).
  * Always throws a sanitised AIProviderError.
  */
 async function withRetry<T>(
   fn: () => Promise<T>,
   attempts = 3
 ): Promise<T> {
-  let lastErr: any
-
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await fn()
-    } catch (err: any) {
-      lastErr = toProviderError(err)
-
-      const status = err?.response?.status
-
-      if (status !== 429 && status !== 500 && status !== 503) {
-        throw lastErr
-      }
-
-      const waitMs = 1000 * Math.pow(2, i)
-
-      console.warn(
-        `[ai] ${status} — retrying in ${waitMs}ms (attempt ${
-          i + 1
-        }/${attempts})`
-      )
-
-      await new Promise((resolve) =>
-        setTimeout(resolve, waitMs)
-      )
-    }
+  try {
+    return await retryAsync(fn, { attempts, label: "[ai]" })
+  } catch (err) {
+    throw toProviderError(err)
   }
-
-  throw lastErr
 }
 
 /** Idle timeout for streamed answers (time without any new data). */
@@ -708,10 +686,34 @@ export function geminiFastModel(): string {
 
 let quickThinkingOff = true
 
+/**
+ * Does a 400 from the provider complain about the thinking config?
+ * Only then is it safe to stop sending thinkingBudget for every call.
+ */
+export function isThinkingConfigError(err: any): boolean {
+  if (err?.response?.status !== 400) return false
+
+  const data = err?.response?.data
+  let body = ""
+  try {
+    body = typeof data === "string" ? data : JSON.stringify(data ?? "")
+  } catch {
+    body = ""
+  }
+
+  return /thinking/i.test(`${body} ${err?.message ?? ""}`)
+}
+
 export async function quickComplete(
   system: string,
   user: string,
-  opts: { json?: boolean; timeoutMs?: number; maxOutputTokens?: number } = {}
+  opts: {
+    json?: boolean
+    timeoutMs?: number
+    maxOutputTokens?: number
+    /** Abort the request (e.g. the client disconnected). */
+    signal?: AbortSignal
+  } = {}
 ): Promise<string | null> {
   if (env.ai.provider !== "gemini" || !env.ai.geminiApiKey) return null
 
@@ -732,7 +734,7 @@ export async function quickComplete(
           ...(withThinkingOff && quickThinkingOff ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
         },
       },
-      { headers: geminiHeaders(), timeout: opts.timeoutMs ?? 8_000 }
+      { headers: geminiHeaders(), timeout: opts.timeoutMs ?? 8_000, signal: opts.signal }
     )
 
   try {
@@ -741,8 +743,9 @@ export async function quickComplete(
       response = await request(true)
     } catch (err: any) {
       // Some models (e.g. gemini-3.5-flash-lite) reject thinkingBudget 0 with a
-      // generic "invalid argument" 400: remember and retry without it.
-      if (quickThinkingOff && err?.response?.status === 400) {
+      // 400 about thinking: remember and retry without it. Other 400s (bad
+      // input, too long…) must not switch it off for every later call.
+      if (quickThinkingOff && isThinkingConfigError(err)) {
         quickThinkingOff = false
         response = await request(false)
       } else {

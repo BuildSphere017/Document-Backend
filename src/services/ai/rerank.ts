@@ -139,7 +139,8 @@ export function focusedSnippet(content: string, question: string, title = "", si
 export async function rerankHits(
   question: string,
   hits: ChunkHit[],
-  keep = 8
+  keep = 8,
+  signal?: AbortSignal
 ): Promise<ChunkHit[]> {
   if (hits.length <= keep || !rerankEnabled()) return hits.slice(0, keep)
 
@@ -164,7 +165,7 @@ export async function rerankHits(
         "(10 = contains the answer, 0 = unrelated). Judge relevance only. " +
         'Reply with JSON only: {"scores":[{"i":1,"s":7}, ...]} covering every passage.',
       `QUESTION: ${question}\n\nPASSAGES:\n\n${passages}`,
-      { json: true, timeoutMs: RERANK_TIMEOUT_MS, maxOutputTokens: 1024 }
+      { json: true, timeoutMs: RERANK_TIMEOUT_MS, maxOutputTokens: 1024, signal }
     )
 
     if (!text) return hits.slice(0, keep)

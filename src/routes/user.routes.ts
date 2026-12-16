@@ -9,6 +9,7 @@ import {
   createUserSchema,
   updateUserSchema,
   resetPasswordSchema,
+  updateCategoryAccessSchema,
 } from "../validation/user.validation.js"
 import { asyncHandler } from "../utils/asyncHandler.js"
 
@@ -28,6 +29,7 @@ router.get(
 
 router.put(
   "/:id/category-access",
+  validate(updateCategoryAccessSchema),
   asyncHandler(userController.updateCategoryAccess),
 )
 

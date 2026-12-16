@@ -37,11 +37,15 @@ export const activityService = {
     const { action, limit = 50, cursor } = params
     const items = await prisma.activityLog.findMany({
       where: action ? { action } : undefined,
-      orderBy: { createdAt: "desc" },
+      // id breaks ties between rows logged in the same millisecond, so the
+      // order is total and the cursor (the last returned id) resumes exactly
+      // after that row: Prisma compares (createdAt, id) against the cursor row.
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: limit + 1,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     })
     const hasMore = items.length > limit
-    return { items: items.slice(0, limit), nextCursor: hasMore ? items[limit - 1].id : null }
+    const page = items.slice(0, limit)
+    return { items: page, nextCursor: hasMore ? page[page.length - 1].id : null }
   },
 }

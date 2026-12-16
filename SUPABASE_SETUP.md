@@ -75,8 +75,9 @@ These are done in the Supabase UI, not in code:
 ## One SQL paste (no local psql needed)
 
 Supabase → **SQL Editor → New query** → paste the contents of
-`prisma/sql/01_pgvector.sql` (in this project) → **Run**. This adds the vector
-index used by AI search. You run this once, after the migration below.
+`prisma/sql/01_pgvector.sql` (in this project) → **Run**, then repeat for every
+other file in `prisma/sql/` in name order (02, 03_ai_feedback,
+03_document_fields, 04, 05). Or run `npm run db:apply-sql` (below) instead.
 
 ---
 
@@ -85,8 +86,10 @@ index used by AI search. You run this once, after the migration below.
 ```bash
 npm install
 npm run prisma:generate
-npm run prisma:migrate --name init    # creates all tables in Supabase (uses DIRECT_URL)
-# → now paste prisma/sql/01_pgvector.sql into the Supabase SQL Editor and Run it
+npx prisma db push --skip-generate    # EMPTY database only: creates all tables (uses DIRECT_URL)
+npm run db:apply-sql                   # applies prisma/sql/*.sql in order (01 … 05)
+# Never run `prisma db push` / `prisma migrate dev` again on this database —
+# see README.md → "Database schema".
 npm run db:seed                        # creates your admin + default categories
 npm run dev                            # → http://localhost:4000/api
 ```

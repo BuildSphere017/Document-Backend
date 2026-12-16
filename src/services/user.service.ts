@@ -30,6 +30,65 @@ const userSelect = {
   _count: { select: { documents: true } },
 } as const
 
+/**
+ * Guard against admins locking everyone (or themselves) out. Pure so it can
+ * be unit-tested; returns the error message, or null when the change is OK.
+ *
+ *  - an admin may not remove their own ADMIN role, disable or delete themselves
+ *  - the last active ADMIN may not be demoted, disabled or deleted
+ */
+export function adminLockoutError(args: {
+  actorId: string
+  target: { id: string; role: string; status: string }
+  change: { role?: string; status?: string; delete?: boolean }
+  /** Active, non-deleted ADMINs other than the target. */
+  otherActiveAdmins: number
+}): string | null {
+  const { actorId, target, change, otherActiveAdmins } = args
+  const isSelf = target.id === actorId
+
+  const demotes = change.role !== undefined && change.role !== "ADMIN"
+  const disables = change.status === "DISABLED"
+
+  if (isSelf && change.delete) return "You cannot delete your own account"
+  if (isSelf && demotes && target.role === "ADMIN") {
+    return "You cannot remove your own admin role"
+  }
+  if (isSelf && disables) return "You cannot disable your own account"
+
+  const removesActiveAdmin =
+    target.role === "ADMIN" &&
+    target.status === "ACTIVE" &&
+    (demotes || disables || Boolean(change.delete))
+
+  if (removesActiveAdmin && otherActiveAdmins === 0) {
+    return "This is the last active admin. Make another user an active admin first."
+  }
+
+  return null
+}
+
+async function assertNoAdminLockout(
+  actorId: string,
+  target: { id: string; role: string; status: string },
+  change: { role?: string; status?: string; delete?: boolean },
+) {
+  const otherActiveAdmins =
+    target.role === "ADMIN"
+      ? await prisma.user.count({
+          where: {
+            role: "ADMIN",
+            status: "ACTIVE",
+            deletedAt: null,
+            id: { not: target.id },
+          },
+        })
+      : 0
+
+  const message = adminLockoutError({ actorId, target, change, otherActiveAdmins })
+  if (message) throw ApiError.badRequest(message)
+}
+
 export const userService = {
   async list() {
     const users = await prisma.user.findMany({
@@ -72,7 +131,7 @@ export const userService = {
     })
   },
 
-  async update(id: string, input: UpdateUserInput) {
+  async update(id: string, input: UpdateUserInput, actorId: string) {
     const user = await prisma.user.findFirst({
       where: {
         id,
@@ -83,6 +142,11 @@ export const userService = {
     if (!user) {
       throw ApiError.notFound("User not found")
     }
+
+    await assertNoAdminLockout(actorId, user, {
+      role: input.role,
+      status: input.status,
+    })
 
     return prisma.$transaction(async (tx) => {
       if (input.categoryIds) {
@@ -117,7 +181,7 @@ export const userService = {
     })
   },
 
-  async setStatus(id: string, status: "ACTIVE" | "DISABLED") {
+  async setStatus(id: string, status: "ACTIVE" | "DISABLED", actorId: string) {
     const user = await prisma.user.findFirst({
       where: {
         id,
@@ -128,6 +192,8 @@ export const userService = {
     if (!user) {
       throw ApiError.notFound("User not found")
     }
+
+    await assertNoAdminLockout(actorId, user, { status })
 
     return prisma.user.update({
       where: { id },
@@ -177,6 +243,8 @@ export const userService = {
     if (!user) {
       throw ApiError.notFound("User not found")
     }
+
+    await assertNoAdminLockout(requesterId, user, { delete: true })
 
     await prisma.user.update({
       where: { id },

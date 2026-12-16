@@ -1,3 +1,13 @@
+// ─────────────────────────────────────────────────────────────────────────
+// WARNING: this schema does NOT describe the whole database. The SQL files
+// in prisma/sql/ add objects Prisma cannot express (HNSW vector index,
+// expression / trigram indexes, the partial unique folder-name index, the
+// generated "searchVector" column). `prisma db push` and `prisma migrate dev`
+// would DROP them. Never run either against an existing database — apply
+// changes as a new prisma/sql/NN_*.sql file instead (npm run db:apply-sql).
+// See README.md → "Database schema".
+// ─────────────────────────────────────────────────────────────────────────
+
 generator client {
   provider        = "prisma-client-js"
   previewFeatures = ["postgresqlExtensions"]
@@ -7,7 +17,7 @@ datasource db {
   provider   = "postgresql"
   url        = env("DATABASE_URL") // pooled connection — used by the running app
   directUrl  = env("DIRECT_URL") // direct connection — used by `prisma migrate`
-  extensions = [pgvector(map: "vector")]
+  extensions = [pgvector(map: "vector"), pg_trgm]
 }
 
 enum Role {
@@ -125,7 +135,8 @@ model Folder {
   deletedAt DateTime?
 
   // Name uniqueness among ACTIVE folders (incl. root, where parentId is NULL)
-  // is enforced by a partial unique index in prisma/sql/02_hardening.sql.
+  // is enforced case-insensitively by a partial unique index on
+  // (COALESCE(parentId, ''), lower(name)) — prisma/sql/05_folder_name_ci.sql.
   // A plain @@unique([parentId, name]) blocked re-creating deleted folders
   // and was not enforced for root folders.
   @@index([parentId, name])
@@ -238,6 +249,9 @@ model DocumentChunk {
   page       Int?
   chunkIndex Int
   embedding  Unsupported("vector(768)")?
+  /// Full-text vector, a GENERATED column created by prisma/sql/04_hybrid_search.sql.
+  /// Declared only so Prisma tooling doesn't drop it; never written by the app.
+  searchVector Unsupported("tsvector")?
 
   document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 

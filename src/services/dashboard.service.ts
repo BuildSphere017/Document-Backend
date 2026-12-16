@@ -2,14 +2,20 @@ import { prisma } from "../config/prisma.js"
 import { env } from "../config/env.js"
 import type { Role } from "@prisma/client"
 import { visibleCategoryIds, visibleDocumentWhere } from "./access.js"
+import {
+  dayLabel,
+  istDateKey,
+  istWindowStart,
+  lastIstDayKeys,
+  startOfIstDay,
+} from "../utils/time.js"
 
 const CATEGORY_PALETTE = ["#2563EB", "#F97316", "#10B981", "#8B5CF6", "#0EA5E9", "#EF4444", "#EAB308"]
 
-const startOfToday = () => {
-  const d = new Date()
-  d.setHours(0, 0, 0, 0)
-  return d
-}
+/** Midnight of the current day in India time (independent of server TZ). */
+const startOfToday = () => startOfIstDay()
+
+const TREND_DAYS = 14
 
 const timed = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
   const start = Date.now()
@@ -29,8 +35,7 @@ export const dashboardService = {
     const totalStart = Date.now()
 
     const today = startOfToday()
-    const fourteenDaysAgo = new Date(today)
-    fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 13)
+    const fourteenDaysAgo = istWindowStart(TREND_DAYS)
 
     const catFilter = await timed(
       "permissions",
@@ -53,6 +58,7 @@ export const dashboardService = {
       recentActivity,
       activeUsersToday,
       trendDocs,
+      storageBeforeWindow,
       categories,
     ] = await Promise.all([
       timed("totalDocuments", () =>
@@ -181,6 +187,15 @@ export const dashboardService = {
         }),
       ),
 
+      // Storage of documents created before the window: the starting
+      // point of the cumulative storage trend.
+      timed("storageBeforeWindow", () =>
+        prisma.document.aggregate({
+          where: { ...docWhere, createdAt: { lt: fourteenDaysAgo } },
+          _sum: { size: true },
+        }),
+      ),
+
       timed("categories", () =>
         prisma.category.findMany({
           where: { deletedAt: null },
@@ -204,29 +219,25 @@ export const dashboardService = {
       })
       .sort((a, b) => b.value - a.value)
 
+    // Bucket uploads by India-time calendar day.
     const byDay = new Map<string, number>()
 
     for (const d of trendDocs) {
-      const key = d.createdAt.toISOString().slice(0, 10)
+      const key = istDateKey(d.createdAt)
       byDay.set(key, (byDay.get(key) ?? 0) + Number(d.size))
     }
 
+    // Running total of storage (active documents the user can see) at the
+    // end of each day: starts from everything created before the window,
+    // then adds each day's uploads.
     const storageTrend: { date: string; bytes: number }[] = []
-    let cumulative = 0
+    let cumulative = Number(storageBeforeWindow._sum.size ?? 0)
 
-    for (let i = 13; i >= 0; i--) {
-      const day = new Date(today)
-      day.setDate(day.getDate() - i)
-
-      const key = day.toISOString().slice(0, 10)
-
+    for (const key of lastIstDayKeys(TREND_DAYS)) {
       cumulative += byDay.get(key) ?? 0
 
       storageTrend.push({
-        date: day.toLocaleDateString("en-US", {
-          month: "short",
-          day: "numeric",
-        }),
+        date: dayLabel(key),
         bytes: cumulative,
       })
     }

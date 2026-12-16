@@ -59,7 +59,8 @@ export const listDocumentsSchema = z.object({
 
 export const createShareSchema = z.object({
   password: z.string().optional().or(z.literal("")).transform((v) => v || undefined),
-  expiresInHours: z.coerce.number().int().min(1).max(8760).optional(),
+  // Omitted → 7 days (168 h). Links always expire, at most after a year.
+  expiresInHours: z.coerce.number().int().min(1).max(8760).default(168),
   maxViews: z.coerce.number().int().min(1).optional(),
 })
 

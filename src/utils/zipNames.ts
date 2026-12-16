@@ -3,6 +3,8 @@
  * unit-tested; see test/zip-names.test.ts.
  */
 
+import { istDateKey } from "./time.js"
+
 /** Strip characters that are unsafe in a path segment on Windows/macOS/Linux. */
 function sanitizeSegment(value: string): string {
   const cleaned = value
@@ -94,13 +96,7 @@ export function displayFileName(title: string, fileName: string): string {
  *   label "Bitumen VG"  → "Makphalt-Bitumen VG-2026-12-15.zip" (category / folder)
  */
 export function zipArchiveName(label?: string, now = new Date()): string {
-  // en-CA formats as YYYY-MM-DD.
-  const date = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(now)
+  const date = istDateKey(now)
 
   const safeLabel = (label ?? "")
     .replace(/[\\/]+/g, "-")

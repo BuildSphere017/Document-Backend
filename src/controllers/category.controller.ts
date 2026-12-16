@@ -5,7 +5,14 @@ import { serialize } from "../utils/serialize.js"
 export const categoryController = {
   async list(req: Request, res: Response) {
     const includeArchived = req.query.includeArchived === "true"
-    res.json(serialize(await categoryService.list(includeArchived)))
+    res.json(
+      serialize(
+        await categoryService.list(
+          { id: req.user!.id, role: req.user!.role },
+          includeArchived,
+        ),
+      ),
+    )
   },
 
   async create(req: Request, res: Response) {

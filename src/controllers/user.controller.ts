@@ -29,19 +29,19 @@ export const userController = {
 
   async update(req: Request, res: Response) {
     res.json(
-      serialize(await userService.update(req.params.id, req.body)),
+      serialize(await userService.update(req.params.id, req.body, req.user!.id)),
     )
   },
 
   async disable(req: Request, res: Response) {
     res.json(
-      serialize(await userService.setStatus(req.params.id, "DISABLED")),
+      serialize(await userService.setStatus(req.params.id, "DISABLED", req.user!.id)),
     )
   },
 
   async enable(req: Request, res: Response) {
     res.json(
-      serialize(await userService.setStatus(req.params.id, "ACTIVE")),
+      serialize(await userService.setStatus(req.params.id, "ACTIVE", req.user!.id)),
     )
   },
 
@@ -78,9 +78,8 @@ export const userController = {
   },
 
   async updateCategoryAccess(req: Request, res: Response) {
-    const categoryIds = Array.isArray(req.body.categoryIds)
-      ? req.body.categoryIds
-      : []
+    // Body validated by updateCategoryAccessSchema.
+    const { categoryIds } = req.body as { categoryIds: string[] }
 
     const result = await userService.updateCategoryAccess(
       req.params.id,

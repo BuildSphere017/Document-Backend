@@ -29,7 +29,17 @@ function logError(req: Request, err: unknown) {
 export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction) {
   // Known application error
   if (err instanceof ApiError) {
-    if (err.statusCode >= 500) logError(req, err)
+    if (err.statusCode >= 500) {
+      logError(req, err)
+      // 5xx messages can carry internal detail (storage / provider errors);
+      // the real message is logged above, clients get a generic one.
+      // 502/503 are only thrown with deliberately user-facing text
+      // ("AI service temporarily unavailable", "server is busy …").
+      const userFacing = err.statusCode === 502 || err.statusCode === 503
+      if (env.isProd && !userFacing) {
+        return res.status(err.statusCode).json({ message: "Internal server error" })
+      }
+    }
     return res.status(err.statusCode).json({
       message: err.message,
       ...(err.details ? { details: err.details } : {}),

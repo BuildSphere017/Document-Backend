@@ -1,10 +1,9 @@
 import { prisma } from "../../config/prisma.js"
 import type { Role } from "@prisma/client"
-import { visibleCategoryIds } from "../access.js"
-import { retrieve, retrieveWithinDocs, chunksForDocs } from "./retrieval.js"
+import { retrieve, retrieveWithinDocs, chunksForDocs, resolveAllowed } from "./retrieval.js"
 import { specificWords } from "./intent.js"
-import { logSnippet } from "./shared.js"
-import type { ChunkHit, DocumentCandidate } from "./shared.js"
+import { logSnippet, searchableDocumentSql } from "./shared.js"
+import type { AllowedCategories, ChunkHit, DocumentCandidate } from "./shared.js"
 
 /**
  * Hybrid retrieval: vector search + Postgres full-text + fuzzy (trigram)
@@ -322,7 +321,8 @@ async function fullTextSearch(
     WHERE
       c."searchVector" @@ q
       AND d."deletedAt" IS NULL
-      AND d.status = 'READY'
+      -- no status filter: the chunk join already means "indexed", so
+      -- documents being reprocessed keep their earlier chunks searchable
       ${scope}
     ORDER BY
       -- chunks containing every query term first, then term rank,
@@ -353,8 +353,15 @@ async function trigramDocuments(
   const params: unknown[] = [words, TRIGRAM_THRESHOLD, limit]
   const scope = scopeClause(params, allowed, documentIds)
 
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: string; sim: number }>>(
-    `
+  /*
+   * `w <% lower(d.title)` is the indexable form of
+   * word_similarity(w, lower(d.title)) >= threshold: it can use the GIN
+   * trigram indexes on lower("title") / lower("fileName")
+   * (04_hybrid_search.sql). The threshold is set to TRIGRAM_THRESHOLD for
+   * this transaction only, so the prefilter keeps exactly the rows the
+   * HAVING clause would keep.
+   */
+  const sql = `
     SELECT d.id, MAX(GREATEST(
       word_similarity(w, lower(d.title)),
       word_similarity(w, lower(d."fileName"))
@@ -362,7 +369,8 @@ async function trigramDocuments(
     FROM "Document" d, unnest($1::text[]) AS w
     WHERE
       d."deletedAt" IS NULL
-      AND d.status = 'READY'
+      AND ${searchableDocumentSql("d")}
+      AND (w <% lower(d.title) OR w <% lower(d."fileName"))
       ${scope}
     GROUP BY d.id
     HAVING MAX(GREATEST(
@@ -371,9 +379,15 @@ async function trigramDocuments(
     )) >= $2
     ORDER BY sim DESC
     LIMIT $3
-    `,
-    ...params
-  )
+    `
+
+  const rows = await prisma.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe(
+      `SELECT set_config('pg_trgm.word_similarity_threshold', $1, true)`,
+      String(TRIGRAM_THRESHOLD)
+    )
+    return tx.$queryRawUnsafe<Array<{ id: string; sim: number }>>(sql, ...params)
+  })
 
   return rows.map((row) => row.id)
 }
@@ -409,7 +423,7 @@ async function titleMatchDocuments(
     ) s
     WHERE
       d."deletedAt" IS NULL
-      AND d.status = 'READY'
+      AND ${searchableDocumentSql("d")}
       ${scope}
     GROUP BY d.id
     HAVING SUM(CASE WHEN s.sim >= $2 THEN s.sim ELSE 0 END) * 2 >= $4
@@ -427,11 +441,12 @@ async function bestChunkPerDoc(
   query: string,
   userId: string,
   role: Role,
-  documentIds: string[]
+  documentIds: string[],
+  allowed?: AllowedCategories
 ): Promise<ChunkHit[]> {
   if (!documentIds.length) return []
 
-  const within = await retrieveWithinDocs(query, userId, role, documentIds, documentIds.length * 3)
+  const within = await retrieveWithinDocs(query, userId, role, documentIds, documentIds.length * 3, allowed)
   const best = new Map<string, ChunkHit>()
   for (const hit of within) {
     if (!best.has(hit.documentId)) best.set(hit.documentId, hit)
@@ -454,7 +469,8 @@ export async function keywordDocsToHits(
   userId: string,
   role: Role,
   keywordDocs: DocumentCandidate[],
-  maxDocs = 8
+  maxDocs = 8,
+  allowed?: AllowedCategories
 ): Promise<ChunkHit[]> {
   const top = keywordDocs.slice(0, maxDocs)
   if (!top.length) return []
@@ -464,7 +480,8 @@ export async function keywordDocsToHits(
     userId,
     role,
     top.map((doc) => doc.id),
-    top.length * 3
+    top.length * 3,
+    allowed
   )
 
   const best = new Map<string, ChunkHit>()
@@ -528,7 +545,7 @@ async function fieldMatchDocuments(
     FROM "Document" d, unnest($1::text[]) AS w
     WHERE
       d."deletedAt" IS NULL
-      AND d.status = 'READY'
+      AND ${searchableDocumentSql("d")}
       ${scope}
       AND (
         strpos(lower(coalesce(d."partyName", '')), w) > 0
@@ -639,15 +656,27 @@ export async function hybridRetrieve(
   userId: string,
   role: Role,
   options: {
-    keywordHits?: ChunkHit[]
+    /**
+     * Keyword-match hits. May be a promise, so keyword matching runs in
+     * parallel with the other retrievers; it is only needed for fusion.
+     */
+    keywordHits?: ChunkHit[] | Promise<ChunkHit[]>
     documentIds?: string[]
     limit?: number
+    /** Visible category ids, when the caller already looked them up. */
+    allowed?: AllowedCategories
   } = {}
 ): Promise<HybridResult> {
-  const { keywordHits = [], documentIds, limit = 30 } = options
+  const { documentIds, limit = 30 } = options
+
+  // Attach a handler now: if it rejects before we await it below, that
+  // must not count as an unhandled rejection.
+  const keywordHitsPromise = Promise.resolve(options.keywordHits ?? [])
+  keywordHitsPromise.catch(() => {})
+
   const [support, allowed] = await Promise.all([
     getHybridSupport(),
-    visibleCategoryIds(userId, role),
+    resolveAllowed(options.allowed, userId, role),
   ])
 
   const guard = async <T>(name: string, fn: () => Promise<T>, empty: T): Promise<T> => {
@@ -665,8 +694,8 @@ export async function hybridRetrieve(
       "semantic",
       () =>
         documentIds?.length
-          ? retrieveWithinDocs(query, userId, role, documentIds, PER_LIST_LIMIT)
-          : retrieve(query, userId, role, PER_LIST_LIMIT),
+          ? retrieveWithinDocs(query, userId, role, documentIds, PER_LIST_LIMIT, allowed)
+          : retrieve(query, userId, role, PER_LIST_LIMIT, allowed),
       [] as ChunkHit[]
     ),
     support.fullText
@@ -689,10 +718,12 @@ export async function hybridRetrieve(
     .map((match) => match.documentId)
 
   const [trigramHits, fieldHits, titleHits] = await Promise.all([
-    guard("trigram chunks", () => bestChunkPerDoc(query, userId, role, trigramIds), [] as ChunkHit[]),
-    guard("field chunks", () => bestChunkPerDoc(query, userId, role, fieldIds), [] as ChunkHit[]),
-    guard("title chunks", () => bestChunkPerDoc(query, userId, role, titleIds), [] as ChunkHit[]),
+    guard("trigram chunks", () => bestChunkPerDoc(query, userId, role, trigramIds, allowed), [] as ChunkHit[]),
+    guard("field chunks", () => bestChunkPerDoc(query, userId, role, fieldIds, allowed), [] as ChunkHit[]),
+    guard("title chunks", () => bestChunkPerDoc(query, userId, role, titleIds, allowed), [] as ChunkHit[]),
   ])
+
+  const keywordHits = await keywordHitsPromise
 
   const hits = applyTitleBoost(
     rrfFuse([

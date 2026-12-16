@@ -3,6 +3,7 @@ import axios from "axios"
 import { Prisma } from "@prisma/client"
 import { env } from "../config/env.js"
 import { geminiFastModel, getAIProvider } from "./ai.provider.js"
+import { retryAsync } from "./retry.js"
 
 /**
  * Structured "key fields" for a document (party, PO number, date, amount…),
@@ -324,16 +325,9 @@ async function callGeminiJson(input: string): Promise<unknown> {
       },
     )
 
-  let data: any
-
-  try {
-    ;({ data } = await request())
-  } catch (err: any) {
-    // One polite retry on rate limiting; anything else bubbles up.
-    if (err?.response?.status !== 429) throw err
-    await new Promise((resolve) => setTimeout(resolve, 3000))
-    ;({ data } = await request())
-  }
+  // Same retry policy as every other provider call (network errors,
+  // 408/429/5xx, Retry-After); anything else bubbles up.
+  const { data } = await retryAsync(request, { attempts: 3, label: "[fields]" })
 
   const text =
     data?.candidates?.[0]?.content?.parts

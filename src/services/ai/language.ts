@@ -131,7 +131,7 @@ export function cleanTranslation(text: string | null | undefined): string | null
  * Build the query used for retrieval. Never throws; falls back to the
  * normalised (or original) query.
  */
-export async function retrievalQuery(query: string): Promise<string> {
+export async function retrievalQuery(query: string, signal?: AbortSignal): Promise<string> {
   const normalized = normalizeSearchQuery(query)
   if (!hasDevanagari(normalized)) return normalized
 
@@ -144,7 +144,7 @@ export async function retrievalQuery(query: string): Promise<string> {
       "Translate this Hindi search query for a company document library into a short English search query. " +
         "Keep product names, codes, numbers and party names exactly. Output only the English query.",
       normalized,
-      { timeoutMs: 4_000, maxOutputTokens: 60 }
+      { timeoutMs: 4_000, maxOutputTokens: 60, signal }
     )
 
     const translated = cleanTranslation(text)

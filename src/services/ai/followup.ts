@@ -74,7 +74,11 @@ export function cleanRewrite(text: string | null | undefined, original: string):
  * Rewrite a follow-up into a standalone search query. Returns the original
  * question when it isn't a follow-up or the rewrite fails. Never throws.
  */
-export async function standaloneQuery(question: string, history: ChatTurn[] | undefined): Promise<string> {
+export async function standaloneQuery(
+  question: string,
+  history: ChatTurn[] | undefined,
+  signal?: AbortSignal
+): Promise<string> {
   const recent = recentHistory(history)
   if (!looksLikeFollowUp(question, recent)) return question
 
@@ -89,7 +93,7 @@ export async function standaloneQuery(question: string, history: ChatTurn[] | un
         "Keep product names, codes, numbers, party names and the user's language. " +
         "Output only the query, nothing else.",
       `CONVERSATION:\n${transcript}\n\nLATEST MESSAGE: ${question}`,
-      { timeoutMs: 5_000, maxOutputTokens: 100 }
+      { timeoutMs: 5_000, maxOutputTokens: 100, signal }
     )
 
     const rewritten = cleanRewrite(text, question)

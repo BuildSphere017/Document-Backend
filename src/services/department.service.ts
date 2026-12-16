@@ -1,5 +1,9 @@
 import { prisma } from "../config/prisma.js"
 import { ApiError } from "../utils/ApiError.js"
+import type {
+  CreateDepartmentInput,
+  UpdateDepartmentInput,
+} from "../validation/department.validation.js"
 
 export const departmentService = {
   async list() {
@@ -9,16 +13,36 @@ export const departmentService = {
     })
   },
 
-  async create(data: { name: string; description?: string; color?: string }) {
-    const exists = await prisma.department.findUnique({ where: { name: data.name } })
+  async create(input: CreateDepartmentInput) {
+    const exists = await prisma.department.findUnique({ where: { name: input.name } })
     if (exists) throw ApiError.conflict("Department name already exists")
-    return prisma.department.create({ data, include: { _count: { select: { users: true } } } })
+    // Whitelist the writable fields; never pass the raw body to Prisma.
+    return prisma.department.create({
+      data: {
+        name: input.name,
+        description: input.description,
+        ...(input.color ? { color: input.color } : {}),
+      },
+      include: { _count: { select: { users: true } } },
+    })
   },
 
-  async update(id: string, data: { name?: string; description?: string; color?: string }) {
+  async update(id: string, input: UpdateDepartmentInput) {
     const dept = await prisma.department.findUnique({ where: { id } })
     if (!dept) throw ApiError.notFound("Department not found")
-    return prisma.department.update({ where: { id }, data, include: { _count: { select: { users: true } } } })
+    if (input.name && input.name !== dept.name) {
+      const taken = await prisma.department.findUnique({ where: { name: input.name } })
+      if (taken) throw ApiError.conflict("Department name already exists")
+    }
+    return prisma.department.update({
+      where: { id },
+      data: {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.color !== undefined ? { color: input.color } : {}),
+      },
+      include: { _count: { select: { users: true } } },
+    })
   },
 
   async remove(id: string) {

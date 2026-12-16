@@ -5,6 +5,7 @@ import { favoriteService } from "../services/favorite.service.js"
 import { tagService } from "../services/tag.service.js"
 import { searchService } from "../services/search.service.js"
 import { exportService } from "../services/export.service.js"
+import { shareService } from "../services/share.service.js"
 import { serialize } from "../utils/serialize.js"
 import { ApiError } from "../utils/ApiError.js"
 
@@ -80,6 +81,30 @@ export const documentController = {
         id: req.user!.id,
         fullName: req.user!.fullName,
         role: req.user!.role,
+      },
+    )
+
+    res.json(serialize(data))
+  },
+
+  async listShares(req: Request, res: Response) {
+    const data = await shareService.listForDocument(req.params.id, {
+      id: req.user!.id,
+      role: req.user!.role,
+    })
+
+    res.set("Cache-Control", "no-store")
+    res.json(serialize(data))
+  },
+
+  async revokeShare(req: Request, res: Response) {
+    const data = await shareService.revoke(
+      req.params.id,
+      req.params.shareId,
+      {
+        id: req.user!.id,
+        role: req.user!.role,
+        fullName: req.user!.fullName,
       },
     )
 

@@ -56,11 +56,23 @@ export const docCardSelect = {
   tags: { select: { tag: true } },
 } as const
 
-/** Throw if a referenced category / folder does not exist (before storing files). */
-async function assertTargetsExist(input: {
-  categoryId?: string
-  folderId?: string
-}) {
+/**
+ * Throw if a referenced category / folder does not exist, or if the
+ * uploader may not put documents into the category (before storing files).
+ *
+ * Upload permission for a category = the uploader can VIEW it (ADMIN /
+ * MANAGER see all categories; others need a Permission row with canView).
+ * The Permission.canUpload flag is not used: nothing in the app ever sets
+ * it (category access only grants canView), so requiring it would lock
+ * the CRM upload flow out. Uploading without a category stays allowed.
+ */
+async function assertTargetsExist(
+  input: {
+    categoryId?: string
+    folderId?: string
+  },
+  allowed: string[] | null,
+) {
   const [category, folder] = await Promise.all([
     input.categoryId
       ? prisma.category.findFirst({
@@ -78,6 +90,95 @@ async function assertTargetsExist(input: {
 
   if (!category) throw ApiError.badRequest("Selected category does not exist")
   if (!folder) throw ApiError.badRequest("Selected folder does not exist")
+
+  if (input.categoryId && !canViewCategory(allowed, input.categoryId)) {
+    throw ApiError.forbidden(
+      "You don't have permission to upload documents to this category",
+    )
+  }
+}
+
+/** Unique object path: <uploader>/<timestamp>-<random>-<safe name>. */
+export function buildStoragePath(actorId: string, originalName: string): string {
+  const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_")
+  const suffix = crypto.randomBytes(4).toString("hex")
+  return `${actorId}/${Date.now()}-${suffix}-${safeName}`
+}
+
+/** Best-effort removal of an uploaded object whose DB write failed. */
+async function discardUploadedObject(storagePath: string) {
+  await storage.remove([storagePath]).catch((err) => {
+    console.error(
+      `[storage] could not remove orphaned object ${storagePath}:`,
+      (err as Error)?.message ?? err,
+    )
+  })
+}
+
+/** Log and swallow a failed non-essential side effect (counters, notifications). */
+function logSideEffectError(what: string) {
+  return (err: unknown) => {
+    console.error(`[documents] ${what} failed:`, (err as Error)?.message ?? err)
+  }
+}
+
+/**
+ * Who may replace an existing document's file through a same-name upload:
+ * an ADMIN, or the user who originally uploaded the document.
+ */
+export function canUploadNewVersion(
+  actor: { id: string; role: Role },
+  doc: { uploadedById: string },
+): boolean {
+  return actor.role === "ADMIN" || doc.uploadedById === actor.id
+}
+
+function versionConflictMessage(title: string): string {
+  return `A document named "${title}" already exists. Rename the file or ask an admin to upload a new version.`
+}
+
+/**
+ * storageUsed accounting rule: a user's counter is the total size of the
+ * CURRENT files of the active documents they own (document.uploadedById).
+ * Archived versions are history and are not counted. So:
+ *  - new document: owner (= uploader) += size
+ *  - new version / revert: owner += newSize - oldSize (whoever performs it)
+ *  - delete: owner -= current size
+ */
+function storageDelta(ownerId: string, delta: bigint) {
+  return {
+    where: { id: ownerId },
+    data: {
+      storageUsed:
+        delta >= 0n ? { increment: delta } : { decrement: -delta },
+    },
+  }
+}
+
+/** Current state of a document row, read with a row lock (FOR UPDATE). */
+type LockedDocument = {
+  version: number
+  storagePath: string
+  size: bigint
+  checksum: string
+  uploadedById: string
+  deletedAt: Date | null
+}
+
+async function lockDocument(
+  tx: Prisma.TransactionClient,
+  id: string,
+): Promise<LockedDocument> {
+  const rows = await tx.$queryRaw<LockedDocument[]>`
+    SELECT "version", "storagePath", "size", "checksum", "uploadedById", "deletedAt"
+    FROM "Document"
+    WHERE "id" = ${id}
+    FOR UPDATE
+  `
+
+  const doc = rows[0]
+  if (!doc || doc.deletedAt) throw ApiError.notFound("Document not found")
+  return { ...doc, size: BigInt(doc.size) }
 }
 
 function shapeDoc(d: any) {
@@ -138,11 +239,6 @@ async function createNewVersion(
   existing: {
     id: string
     title: string
-    version: number
-    storagePath: string
-    size: bigint
-    checksum: string
-    uploadedById: string
   },
   file: Express.Multer.File,
   checksum: string,
@@ -150,47 +246,60 @@ async function createNewVersion(
   note?: string,
 ) {
   const fileType = resolveFileType(file.mimetype)
-  const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")
-  const storagePath = `${actor.id}/${Date.now()}-${safeName}`
+  const storagePath = buildStoragePath(actor.id, file.originalname)
 
   // Upload the new file first; if this fails nothing in the DB changes.
   await storage.upload(storagePath, file.buffer, file.mimetype)
 
-  // Archive the current file and promote the new one atomically.
-  const [, updated] = await prisma.$transaction([
-    prisma.documentVersion.create({
-      data: {
-        documentId: existing.id,
-        version: existing.version,
-        storagePath: existing.storagePath,
-        size: existing.size,
-        checksum: existing.checksum,
-        uploadedById: existing.uploadedById,
-        note: note ?? null,
-      },
-    }),
-    prisma.document.update({
-      where: { id: existing.id },
-      data: {
-        fileName: file.originalname,
-        storagePath,
-        mimeType: file.mimetype,
-        fileType,
-        size: BigInt(file.size),
-        checksum,
-        version: { increment: 1 },
-        status: "PROCESSING",
-      },
-      select: docCardSelect,
-    }),
-  ])
+  // Archive the current file and promote the new one atomically. The row
+  // lock serialises concurrent versioning of the same document, so the
+  // version number read here is the one being replaced.
+  let updated
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      const current = await lockDocument(tx, existing.id)
 
-  await prisma.user
-    .update({
-      where: { id: actor.id },
-      data: { storageUsed: { increment: BigInt(file.size) } },
+      await tx.documentVersion.create({
+        data: {
+          documentId: existing.id,
+          version: current.version,
+          storagePath: current.storagePath,
+          size: current.size,
+          checksum: current.checksum,
+          uploadedById: current.uploadedById,
+          note: note ?? null,
+        },
+      })
+
+      const doc = await tx.document.update({
+        where: { id: existing.id },
+        data: {
+          fileName: file.originalname,
+          storagePath,
+          mimeType: file.mimetype,
+          fileType,
+          size: BigInt(file.size),
+          checksum,
+          version: current.version + 1,
+          status: "PROCESSING",
+        },
+        select: docCardSelect,
+      })
+
+      // The owner's counter now covers the new current file.
+      await tx.user.update(
+        storageDelta(current.uploadedById, BigInt(file.size) - current.size),
+      )
+
+      return doc
     })
-    .catch(() => {})
+  } catch (err) {
+    await discardUploadedObject(storagePath)
+    throw err
+  }
+
+  // Re-extract, re-chunk and re-embed the new content for AI search.
+  enqueueDocumentProcessing(existing.id)
 
   await activityService.log({
     action: "UPLOAD",
@@ -212,10 +321,7 @@ async function createNewVersion(
         link: "/documents",
       },
     })
-    .catch(() => {})
-
-  // Re-extract, re-chunk and re-embed the new content for AI search.
-  enqueueDocumentProcessing(existing.id)
+    .catch(logSideEffectError("notification"))
 
   return shapeDoc(updated)
 }
@@ -420,6 +526,9 @@ if (q?.trim()) {
   return where
 }
 
+/** Share links expire after 7 days unless another expiry is requested. */
+export const DEFAULT_SHARE_EXPIRY_HOURS = 24 * 7
+
 export const documentService = {
   async list(
     userId: string,
@@ -463,10 +572,11 @@ export const documentService = {
       )
     }
 
-    // Validate references before anything is written to storage.
-    await assertTargetsExist(input)
-
     const allowed = await visibleCategoryIds(actor.id, actor.role)
+
+    // Validate references and upload permission before anything is
+    // written to storage.
+    await assertTargetsExist(input, allowed)
 
     const checksum = crypto
       .createHash("sha256")
@@ -485,6 +595,11 @@ export const documentService = {
           `"${existingByName.title}" already contains this exact file — no changes detected.`,
           { documentId: existingByName.id, unchanged: true },
         )
+      }
+
+      // Only an admin or the original uploader may replace the file.
+      if (!canUploadNewVersion(actor, existingByName)) {
+        throw ApiError.conflict(versionConflictMessage(existingByName.title))
       }
 
       const updated = await createNewVersion(
@@ -508,15 +623,11 @@ export const documentService = {
             `This file is already in the library as "${duplicate.title}"`,
             { documentId: duplicate.id },
           )
-        : ApiError.conflict("This exact file already exists in the library.")
+        : ApiError.conflict("This file has already been uploaded.")
     }
 
     const fileType = resolveFileType(file.mimetype)
-    const safeName = file.originalname.replace(
-      /[^a-zA-Z0-9._-]/g,
-      "_",
-    )
-    const storagePath = `${actor.id}/${Date.now()}-${safeName}`
+    const storagePath = buildStoragePath(actor.id, file.originalname)
 
     await storage.upload(
       storagePath,
@@ -524,33 +635,39 @@ export const documentService = {
       file.mimetype,
     )
 
-    const doc = await prisma.document.create({
-      data: {
-        title: input.title,
-        description: input.description,
-        keyword: input.keyword,
-        fileName: file.originalname,
-        storagePath,
-        mimeType: file.mimetype,
-        fileType,
-        size: BigInt(file.size),
-        checksum,
-        status: "PROCESSING",
-        categoryId: input.categoryId,
-        folderId: input.folderId,
-        uploadedById: actor.id,
-      },
-      select: docCardSelect,
-    })
-
-    await prisma.user.update({
-      where: { id: actor.id },
-      data: {
-        storageUsed: {
-          increment: BigInt(file.size),
+    let doc
+    try {
+      doc = await prisma.document.create({
+        data: {
+          title: input.title,
+          description: input.description,
+          keyword: input.keyword,
+          fileName: file.originalname,
+          storagePath,
+          mimeType: file.mimetype,
+          fileType,
+          size: BigInt(file.size),
+          checksum,
+          status: "PROCESSING",
+          categoryId: input.categoryId,
+          folderId: input.folderId,
+          uploadedById: actor.id,
         },
-      },
-    })
+        select: docCardSelect,
+      })
+    } catch (err) {
+      // Don't leave an object in storage that no document points to.
+      await discardUploadedObject(storagePath)
+      throw err
+    }
+
+    // Queue AI processing first, so a failing side effect below can never
+    // leave the document stuck in PROCESSING.
+    enqueueDocumentProcessing(doc.id)
+
+    await prisma.user
+      .update(storageDelta(actor.id, BigInt(file.size)))
+      .catch(logSideEffectError("storageUsed update"))
 
     await activityService.log({
       action: "UPLOAD",
@@ -571,9 +688,7 @@ export const documentService = {
           link: "/documents",
         },
       })
-      .catch(() => {})
-
-    enqueueDocumentProcessing(doc.id)
+      .catch(logSideEffectError("notification"))
 
     return shapeDoc(doc)
   },
@@ -594,15 +709,17 @@ export const documentService = {
     const categoryId = input.categoryId || undefined
     const folderId = input.folderId || undefined
 
-    await assertTargetsExist({ categoryId, folderId })
-
     const allowed = await visibleCategoryIds(actor.id, actor.role)
+
+    await assertTargetsExist({ categoryId, folderId }, allowed)
 
     const results: {
       fileName: string
       status: "uploaded" | "versioned" | "duplicate" | "failed"
       title?: string
       version?: number
+      /** Why a file failed, when it is something the user can act on. */
+      message?: string
     }[] = []
 
     for (const file of files) {
@@ -621,6 +738,16 @@ export const documentService = {
             results.push({
               fileName: file.originalname,
               status: "duplicate",
+            })
+            continue
+          }
+
+          // Only an admin or the original uploader may replace the file.
+          if (!canUploadNewVersion(actor, existingByName)) {
+            results.push({
+              fileName: file.originalname,
+              status: "failed",
+              message: versionConflictMessage(existingByName.title),
             })
             continue
           }
@@ -652,11 +779,7 @@ export const documentService = {
         }
 
         const fileType = resolveFileType(file.mimetype)
-        const safeName = file.originalname.replace(
-          /[^a-zA-Z0-9._-]/g,
-          "_",
-        )
-        const storagePath = `${actor.id}/${Date.now()}-${safeName}`
+        const storagePath = buildStoragePath(actor.id, file.originalname)
 
         await storage.upload(
           storagePath,
@@ -666,30 +789,36 @@ export const documentService = {
 
         const title = file.originalname.replace(/\.[^.]+$/, "")
 
-        const doc = await prisma.document.create({
-          data: {
-            title,
-            fileName: file.originalname,
-            storagePath,
-            mimeType: file.mimetype,
-            fileType,
-            size: BigInt(file.size),
-            checksum,
-            status: "PROCESSING",
-            categoryId,
-            folderId,
-            uploadedById: actor.id,
-          },
-        })
-
-        await prisma.user.update({
-          where: { id: actor.id },
-          data: {
-            storageUsed: {
-              increment: BigInt(file.size),
+        let doc
+        try {
+          doc = await prisma.document.create({
+            data: {
+              title,
+              fileName: file.originalname,
+              storagePath,
+              mimeType: file.mimetype,
+              fileType,
+              size: BigInt(file.size),
+              checksum,
+              status: "PROCESSING",
+              categoryId,
+              folderId,
+              uploadedById: actor.id,
             },
-          },
-        })
+            select: { id: true, title: true },
+          })
+        } catch (err) {
+          await discardUploadedObject(storagePath)
+          throw err
+        }
+
+        // Queue first: the side effects below must never leave the
+        // document stuck in PROCESSING.
+        enqueueDocumentProcessing(doc.id)
+
+        await prisma.user
+          .update(storageDelta(actor.id, BigInt(file.size)))
+          .catch(logSideEffectError("storageUsed update"))
 
         await activityService.log({
           action: "UPLOAD",
@@ -699,8 +828,6 @@ export const documentService = {
           targetId: doc.id,
           targetTitle: doc.title,
         })
-
-        enqueueDocumentProcessing(doc.id)
 
         results.push({
           fileName: file.originalname,
@@ -779,10 +906,9 @@ export const documentService = {
 
     const allowed = await visibleCategoryIds(userId, role)
 
+    // 404 (not 403) so document ids can't be probed.
     if (!canViewCategory(allowed, doc.categoryId)) {
-      throw ApiError.forbidden(
-        "You don't have access to this document",
-      )
+      throw ApiError.notFound("Document not found")
     }
 
     const url = await storage.signedUrl(
@@ -832,23 +958,26 @@ export const documentService = {
       throw ApiError.notFound("Document not found")
     }
 
-    await prisma.document.update({
-      where: { id },
-      data: {
-        deletedAt: new Date(),
-      },
-    })
-
-    await prisma.user
-      .update({
-        where: { id: doc.uploadedById },
+    // Soft delete, and drop the document's AI chunks in the same
+    // transaction: a deleted document is never searchable again (there is
+    // no restore), and its embeddings would only bloat the HNSW index.
+    // Stored files are kept; scripts/purge-deleted.ts removes them later.
+    await prisma.$transaction([
+      prisma.document.update({
+        where: { id },
         data: {
-          storageUsed: {
-            decrement: doc.size,
-          },
+          deletedAt: new Date(),
         },
-      })
-      .catch(() => {})
+      }),
+      prisma.documentChunk.deleteMany({
+        where: { documentId: id },
+      }),
+    ])
+
+    // Owner's counter no longer covers this document's current file.
+    await prisma.user
+      .update(storageDelta(doc.uploadedById, -doc.size))
+      .catch(logSideEffectError("storageUsed update"))
 
     await activityService.log({
       action: "DELETE",
@@ -887,21 +1016,22 @@ export const documentService = {
     // A user may only share a document they are allowed to view.
     const allowed = await visibleCategoryIds(actor.id, actor.role)
 
+    // 404 (not 403) so document ids can't be probed.
     if (!canViewCategory(allowed, doc.categoryId)) {
-      throw ApiError.forbidden(
-        "You don't have access to this document",
-      )
+      throw ApiError.notFound("Document not found")
     }
 
     const passwordHash = input.password
       ? await bcrypt.hash(input.password, 10)
       : undefined
 
-    const expiresAt = input.expiresInHours
-      ? new Date(
-          Date.now() + input.expiresInHours * 3600 * 1000,
-        )
-      : undefined
+    // Links always expire; 7 days unless the caller picks otherwise.
+    const expiresInHours =
+      input.expiresInHours ?? DEFAULT_SHARE_EXPIRY_HOURS
+
+    const expiresAt = new Date(
+      Date.now() + expiresInHours * 3600 * 1000,
+    )
 
     const share = await prisma.share.create({
       data: {
@@ -1035,8 +1165,9 @@ export const documentService = {
 
     const allowed = await visibleCategoryIds(userId, role)
 
+    // 404 (not 403) so document ids can't be probed.
     if (!canViewCategory(allowed, doc.categoryId)) {
-      throw ApiError.forbidden("You don't have access to this document")
+      throw ApiError.notFound("Document not found")
     }
 
     const history = await prisma.documentVersion.findMany({
@@ -1098,8 +1229,9 @@ export const documentService = {
 
     const allowed = await visibleCategoryIds(userId, role)
 
+    // 404 (not 403) so document ids can't be probed.
     if (!canViewCategory(allowed, doc.categoryId)) {
-      throw ApiError.forbidden("You don't have access to this document")
+      throw ApiError.notFound("Document not found")
     }
 
     let storagePath = doc.storagePath
@@ -1150,52 +1282,57 @@ export const documentService = {
     version: number,
     actor: { id: string; fullName: string },
   ) {
-    const doc = await prisma.document.findFirst({
-      where: { id, deletedAt: null },
-    })
+    // Read the current version, archive it and promote the target under a
+    // row lock, so concurrent reverts / uploads can't allocate the same
+    // version number.
+    const { doc, updated } = await prisma.$transaction(async (tx) => {
+      const current = await lockDocument(tx, id)
 
-    if (!doc) {
-      throw ApiError.notFound("Document not found")
-    }
+      if (version === current.version) {
+        throw ApiError.badRequest("That version is already the current one")
+      }
 
-    if (version === doc.version) {
-      throw ApiError.badRequest("That version is already the current one")
-    }
+      const target = await tx.documentVersion.findFirst({
+        where: { documentId: id, version },
+      })
 
-    const target = await prisma.documentVersion.findFirst({
-      where: { documentId: id, version },
-    })
+      if (!target) {
+        throw ApiError.notFound("That version was not found")
+      }
 
-    if (!target) {
-      throw ApiError.notFound("That version was not found")
-    }
-
-    const [, updated] = await prisma.$transaction([
       // Archive the current live file so nothing is lost.
-      prisma.documentVersion.create({
+      await tx.documentVersion.create({
         data: {
-          documentId: doc.id,
-          version: doc.version,
-          storagePath: doc.storagePath,
-          size: doc.size,
-          checksum: doc.checksum,
-          uploadedById: doc.uploadedById,
+          documentId: id,
+          version: current.version,
+          storagePath: current.storagePath,
+          size: current.size,
+          checksum: current.checksum,
+          uploadedById: current.uploadedById,
           note: `Replaced by revert to v${version}`,
         },
-      }),
+      })
+
       // Promote the chosen version's file to current.
-      prisma.document.update({
-        where: { id: doc.id },
+      const promoted = await tx.document.update({
+        where: { id },
         data: {
           storagePath: target.storagePath,
           size: target.size,
           checksum: target.checksum,
-          version: { increment: 1 },
+          version: current.version + 1,
           status: "PROCESSING",
         },
         select: docCardSelect,
-      }),
-    ])
+      })
+
+      // The owner's counter follows the current file's size.
+      await tx.user.update(
+        storageDelta(current.uploadedById, target.size - current.size),
+      )
+
+      return { doc: { id }, updated: promoted }
+    })
 
     await activityService.log({
       action: "UPLOAD",
@@ -1217,7 +1354,7 @@ export const documentService = {
           link: "/documents",
         },
       })
-      .catch(() => {})
+      .catch(logSideEffectError("notification"))
 
     enqueueDocumentProcessing(doc.id)
 

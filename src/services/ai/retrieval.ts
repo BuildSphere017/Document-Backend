@@ -2,8 +2,75 @@ import { prisma } from "../../config/prisma.js"
 import type { Role } from "@prisma/client"
 import { visibleCategoryIds } from "../access.js"
 import { logSnippet, MAX_DISTANCE, toVectorLiteral } from "./shared.js"
-import type { ChunkHit } from "./shared.js"
+import type { AllowedCategories, ChunkHit } from "./shared.js"
 import { embedCached } from "./embedCache.js"
+
+/**
+ * Visible category ids for the user, unless the caller already looked
+ * them up for this request.
+ */
+export async function resolveAllowed(
+  allowed: AllowedCategories,
+  userId: string,
+  role: Role
+): Promise<string[] | null> {
+  return allowed === undefined ? visibleCategoryIds(userId, role) : allowed
+}
+
+/**
+ * HNSW candidate list size for vector queries (env AI_HNSW_EF_SEARCH,
+ * default 200; 0 disables). pgvector's default of 40 returns too few rows
+ * once permission / document filters are applied after the index scan.
+ */
+export function hnswEfSearch(): number {
+  const raw = process.env.AI_HNSW_EF_SEARCH
+  if (raw === undefined || raw.trim() === "") return 200
+
+  const value = Math.floor(Number(raw))
+  if (!Number.isFinite(value) || value <= 0) return 0
+
+  // pgvector accepts 1..1000.
+  return Math.min(1000, value)
+}
+
+let efSearchUnsupported = false
+
+/**
+ * Run a vector-search query with `SET LOCAL hnsw.ef_search` in its own
+ * transaction. If the setting is rejected (older pgvector / no extension),
+ * it is skipped from then on and the query runs plainly.
+ */
+async function vectorQuery<T>(sql: string, params: unknown[]): Promise<T[]> {
+  const ef = hnswEfSearch()
+
+  if (!ef || efSearchUnsupported) {
+    return prisma.$queryRawUnsafe<T[]>(sql, ...params)
+  }
+
+  let settingApplied = false
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      // ef is a validated integer: safe to inline (SET can't take parameters).
+      await tx.$executeRawUnsafe(`SET LOCAL hnsw.ef_search = ${ef}`)
+      settingApplied = true
+      return tx.$queryRawUnsafe<T[]>(sql, ...params)
+    })
+  } catch (error: any) {
+    if (settingApplied) throw error
+
+    const message = String(error?.message ?? error)
+
+    // Remember only a real "unknown setting" error, not e.g. a pool timeout.
+    if (/ef_search|hnsw|parameter/i.test(message)) efSearchUnsupported = true
+
+    console.warn(
+      "[ai:retrieve] hnsw.ef_search not applied; using defaults:",
+      message.split("\n").pop()
+    )
+    return prisma.$queryRawUnsafe<T[]>(sql, ...params)
+  }
+}
 
 /**
  * Semantic vector search.
@@ -12,20 +79,19 @@ export async function retrieve(
   query: string,
   userId: string,
   role: Role,
-  limit = 16
+  limit = 16,
+  allowedCategories?: AllowedCategories
 ): Promise<ChunkHit[]> {
-  const embedding = await embedCached(query)
+  const [embedding, allowed] = await Promise.all([
+    embedCached(query),
+    resolveAllowed(allowedCategories, userId, role),
+  ])
 
   if (!embedding || embedding.length === 0) {
     return []
   }
 
   const vector = toVectorLiteral(embedding)
-
-  const allowed = await visibleCategoryIds(
-    userId,
-    role
-  )
 
   const permissionCondition =
     allowed === null
@@ -46,8 +112,11 @@ export async function retrieve(
     )
   }
 
+  // No status filter: the chunk join already means "has chunks", so READY
+  // documents and documents being reprocessed (or whose re-run failed)
+  // keep their earlier chunks searchable.
   const rows =
-    await prisma.$queryRawUnsafe<ChunkHit[]>(
+    await vectorQuery<ChunkHit>(
       `
       SELECT
         c.id AS "chunkId",
@@ -64,7 +133,6 @@ export async function retrieve(
         ON d.id = c."documentId"
       WHERE
         d."deletedAt" IS NULL
-        AND d.status = 'READY'
         AND c.embedding IS NOT NULL
         AND (c.embedding <=> $1::vector) < $3
         ${permissionCondition}
@@ -72,7 +140,7 @@ export async function retrieve(
         c.embedding <=> $1::vector
       LIMIT $2
       `,
-      ...params
+      params
     )
 
   if (rows.length) {
@@ -112,6 +180,7 @@ export async function chunksForDocs(
     return []
   }
 
+  // No status filter: joined chunks imply the document has been indexed.
   const rows =
     await prisma.$queryRawUnsafe<ChunkHit[]>(
       `
@@ -132,7 +201,6 @@ export async function chunksForDocs(
       WHERE
         c."documentId" = ANY($1::text[])
         AND d."deletedAt" IS NULL
-        AND d.status = 'READY'
       ORDER BY
         c."documentId",
         c."chunkIndex" ASC
@@ -172,24 +240,23 @@ export async function retrieveWithinDocs(
   userId: string,
   role: Role,
   documentIds: string[],
-  limit = 16
+  limit = 16,
+  allowedCategories?: AllowedCategories
 ): Promise<ChunkHit[]> {
   if (documentIds.length === 0) {
     return []
   }
 
-  const embedding = await embedCached(query)
+  const [embedding, allowed] = await Promise.all([
+    embedCached(query),
+    resolveAllowed(allowedCategories, userId, role),
+  ])
 
   if (!embedding || embedding.length === 0) {
     return []
   }
 
   const vector = toVectorLiteral(embedding)
-
-  const allowed = await visibleCategoryIds(
-    userId,
-    role
-  )
 
   const permissionCondition =
     allowed === null
@@ -211,8 +278,9 @@ export async function retrieveWithinDocs(
     )
   }
 
+  // No status filter: see retrieve().
   const rows =
-    await prisma.$queryRawUnsafe<ChunkHit[]>(
+    await vectorQuery<ChunkHit>(
       `
       SELECT
         c.id AS "chunkId",
@@ -230,7 +298,6 @@ export async function retrieveWithinDocs(
       WHERE
         c."documentId" = ANY($4::text[])
         AND d."deletedAt" IS NULL
-        AND d.status = 'READY'
         AND c.embedding IS NOT NULL
         AND (c.embedding <=> $1::vector) < $3
         ${permissionCondition}
@@ -238,7 +305,7 @@ export async function retrieveWithinDocs(
         c.embedding <=> $1::vector
       LIMIT $2
       `,
-      ...params
+      params
     )
 
   return rows

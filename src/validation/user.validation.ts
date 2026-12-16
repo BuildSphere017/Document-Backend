@@ -25,5 +25,10 @@ export const resetPasswordSchema = z.object({
   password: z.string().min(8, "Password must be at least 8 characters"),
 })
 
+/** PUT /users/:id/category-access — the full set of viewable categories. */
+export const updateCategoryAccessSchema = z.object({
+  categoryIds: z.array(z.string().trim().min(1).max(64)).max(500),
+})
+
 export type CreateUserInput = z.infer<typeof createUserSchema>
 export type UpdateUserInput = z.infer<typeof updateUserSchema>

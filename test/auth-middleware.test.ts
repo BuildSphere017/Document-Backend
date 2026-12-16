@@ -97,3 +97,32 @@ describe("authenticate (Bearer)", () => {
     assert.equal((await run(expired)).error?.statusCode, 401)
   })
 })
+
+describe("authorizeDocumentUpload (admin only)", () => {
+  const run = async (user: unknown) => {
+    const { authorizeDocumentUpload } = await import("../src/middleware/auth.middleware.js")
+    let passed: unknown = "not called"
+    authorizeDocumentUpload({ user } as never, {} as never, (err?: unknown) => {
+      passed = err
+    })
+    return passed as { statusCode?: number } | undefined
+  }
+
+  test("allows ADMIN", async () => {
+    assert.equal(await run({ id: "a", role: "ADMIN", department: null }), undefined)
+  })
+
+  test("rejects CRM-department and other non-admin users with 403", async () => {
+    for (const user of [
+      { id: "c", role: "SALES", department: "CRM" },
+      { id: "m", role: "MANAGER", department: "CRM" },
+      { id: "s", role: "SALES", department: null },
+    ]) {
+      assert.equal((await run(user))?.statusCode, 403)
+    }
+  })
+
+  test("rejects a missing user with 401", async () => {
+    assert.equal((await run(undefined))?.statusCode, 401)
+  })
+})

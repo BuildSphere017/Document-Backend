@@ -12,7 +12,12 @@ export const folderController = {
         : null
 
     res.json(
-      serialize(await folderService.list(parentId))
+      serialize(
+        await folderService.list(parentId, {
+          id: req.user!.id,
+          role: req.user!.role,
+        }),
+      )
     )
   },
 
@@ -28,10 +33,8 @@ export const folderController = {
   },
 
   async create(req: Request, res: Response) {
-    const parentId =
-      typeof req.body.parentId === "string"
-        ? req.body.parentId
-        : null
+    // Body validated by createFolderSchema ("" / missing parentId → null).
+    const parentId: string | null = req.body.parentId ?? null
 
     res.status(201).json(
       serialize(
@@ -64,10 +67,7 @@ export const folderController = {
   },
 
   async move(req: Request, res: Response) {
-    const newParentId =
-      typeof req.body.parentId === "string"
-        ? req.body.parentId
-        : null
+    const newParentId: string | null = req.body.parentId ?? null
 
     res.json(
       serialize(
@@ -80,10 +80,7 @@ export const folderController = {
   },
 
   async moveDocument(req: Request, res: Response) {
-    const folderId =
-      typeof req.body.folderId === "string"
-        ? req.body.folderId
-        : null
+    const folderId: string | null = req.body.folderId ?? null
 
     res.json(
       serialize(
