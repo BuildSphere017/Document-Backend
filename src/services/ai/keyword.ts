@@ -296,7 +296,7 @@ export async function keywordMatch(
       d."fileType"::text AS "fileType",
       d.description,
       d.summary,
-      left(d."extractedText", $2) AS "extractedText",
+      left(d."extractedText", $2::int) AS "extractedText",
       ARRAY(
         SELECT w FROM unnest($3::text[]) AS w
         WHERE strpos(lower(coalesce(d."extractedText", '')), w) > 0
