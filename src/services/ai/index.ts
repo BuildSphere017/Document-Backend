@@ -5,7 +5,13 @@ import { ApiError } from "../../utils/ApiError.js"
 import type { Role } from "@prisma/client"
 import { logSnippet } from "./shared.js"
 import type { ChunkHit } from "./shared.js"
-import { isFetchRequest, extractQueryIntent, satisfiesQueryIntent } from "./intent.js"
+import {
+  isFetchRequest,
+  extractQueryIntent,
+  satisfiesQueryIntent,
+  preferTitledSubjectMatches,
+} from "./intent.js"
+import { tidyStoredSummary } from "../../utils/text.js"
 import { retrieve, chunksForDocs, retrieveWithinDocs } from "./retrieval.js"
 import { visibleCategoryIds } from "../access.js"
 import { keywordMatch } from "./keyword.js"
@@ -248,7 +254,9 @@ export const aiService = {
         JSON.stringify(queryIntent)
       )
 
-      const strongDocuments =
+      // "TDS of MAK PREMIX": when some documents carry the product in
+      // their title, drop TDSs of other products that only mention it.
+      const strongDocuments = preferTitledSubjectMatches(
         keywordDocs.filter(
           (document) => {
             if (!isStrongDocumentMatch(document)) {
@@ -261,7 +269,9 @@ export const aiService = {
               retrievalText
             )
           }
-        )
+        ),
+        queryIntent
+      )
 
       /*
        * Do not use semantic-only results
@@ -425,9 +435,11 @@ export const aiService = {
         selectedDocuments
           .map(
             (document) => {
-              const summary =
+              // Older summaries were cut mid-sentence at 1200 chars.
+              const summary = tidyStoredSummary(
                 document.summary ||
                 document.description
+              )
 
               return summary
                 ? `• ${document.title} — ${summary}`

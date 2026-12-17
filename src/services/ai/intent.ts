@@ -444,6 +444,9 @@ export const QUERY_DOCUMENT_TYPE_TERMS = new Set([
   "warranty", "warranties",
   "manual", "manuals",
   "datasheet", "datasheets",
+  // Common abbreviations: technical / (material) safety data sheet,
+  // certificate of analysis.
+  "tds", "msds", "sds", "coa",
   "brochure", "brochures",
   "catalogue", "catalogues", "catalog", "catalogs",
   "specification", "specifications",
@@ -539,18 +542,13 @@ export function satisfiesQueryIntent(
      *
      * prefer an exact subject match in the document identity.
      *
-     * Token boundaries are important here:
-     * "mak premix" must NOT match "mak premix instant".
+     * Whole words only: "mak premix" matches "mak premix superior tds"
+     * but not "mak premixes".
      */
-    const subjectPattern = new RegExp(
-      `(?:^|\\s)${subjectPhrase
-        .replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")
-        .replace(/\\s+/g, "\\\\s+")}(?:$|\\s)`,
-      "i"
-    )
-
+    // Both sides are normalized (single spaces, no punctuation), so a
+    // space-padded substring check is a whole-word phrase match.
     const subjectInIdentity =
-      subjectPattern.test(identityText)
+      containsPhrase(identityText, subjectPhrase)
 
     if (subjectInIdentity) {
       // Exact subject identity is the strongest signal.
@@ -561,9 +559,11 @@ export function satisfiesQueryIntent(
        * are present. This supports reports whose title is generic
        * but whose body identifies the tested product.
        */
+      // Whole words only: "premix" must not match "premixes".
+      const allWords = new Set(allText.split(" "))
       const subjectTermHits =
         intent.subjectTerms.filter((term) =>
-          allText.includes(term)
+          allWords.has(term)
         ).length
 
       if (
@@ -634,4 +634,65 @@ export function satisfiesQueryIntent(
   }
 
   return true
+}
+
+/** Whole-word phrase match on normalized text. */
+function containsPhrase(text: string, phrase: string): boolean {
+  if (!phrase) return false
+  return ` ${text} `.includes(` ${phrase} `)
+}
+
+/** Title, file name and keyword of a document, normalized. */
+function nameText(candidate: DocumentCandidate): string {
+  return [candidate.title, candidate.fileName, candidate.keyword]
+    .map(normalizeText)
+    .join(" ")
+}
+
+/** The requested subject ("mak premix") appears in the document's name. */
+export function subjectInTitle(
+  candidate: DocumentCandidate,
+  intent: QueryIntent
+): boolean {
+  return containsPhrase(nameText(candidate), intent.subjectTerms.join(" "))
+}
+
+/** Every requested document type ("tds") appears in the document's name. */
+export function documentTypeInTitle(
+  candidate: DocumentCandidate,
+  intent: QueryIntent
+): boolean {
+  if (intent.documentTypeTerms.length === 0) return false
+  const words = new Set(nameText(candidate).split(" "))
+  return intent.documentTypeTerms.every((term) => words.has(term))
+}
+
+/**
+ * For a request like "TDS of MAK PREMIX": when at least one document has
+ * the subject in its name, drop documents that are named as the requested
+ * type but for a different subject ("MAK EMULSION TDS" that merely
+ * mentions premix in its body). Documents with a generic name (e.g. a lab
+ * report titled only by number) are kept. No change when the query has no
+ * subject or no document type.
+ */
+export function preferTitledSubjectMatches<T extends DocumentCandidate>(
+  documents: T[],
+  intent: QueryIntent
+): T[] {
+  if (
+    intent.subjectTerms.length === 0 ||
+    intent.documentTypeTerms.length === 0
+  ) {
+    return documents
+  }
+
+  if (!documents.some((document) => subjectInTitle(document, intent))) {
+    return documents
+  }
+
+  return documents.filter(
+    (document) =>
+      subjectInTitle(document, intent) ||
+      !documentTypeInTitle(document, intent)
+  )
 }

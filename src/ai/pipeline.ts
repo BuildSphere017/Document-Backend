@@ -10,6 +10,7 @@ import { storage } from "../storage/supabase.storage.js"
 import { env } from "../config/env.js"
 import type { FileType, Prisma } from "@prisma/client"
 import { envMs, TimeoutError } from "./timeout.js"
+import { clipToSentence, SUMMARY_MAX_CHARS_STORED } from "../utils/text.js"
 
 /**
  * Convert a JS number[] into a pgvector literal.
@@ -756,7 +757,8 @@ ${text.slice(0, SUMMARY_MAX_CHARS)}
       )
 
     if (generated?.trim()) {
-      summary = generated.trim().slice(0, 1200)
+      // End on a complete sentence rather than mid-word.
+      summary = clipToSentence(generated, SUMMARY_MAX_CHARS_STORED)
     }
 
     console.log(
