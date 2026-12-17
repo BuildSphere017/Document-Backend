@@ -10,7 +10,9 @@ import {
   extractQueryIntent,
   satisfiesQueryIntent,
   preferTitledSubjectMatches,
+  parseListRequest,
 } from "./intent.js"
+import { findListDocuments, formatListAnswer, listResultCards } from "./list.js"
 import { tidyStoredSummary } from "../../utils/text.js"
 import { retrieve, chunksForDocs, retrieveWithinDocs } from "./retrieval.js"
 import { visibleCategoryIds } from "../access.js"
@@ -183,6 +185,41 @@ export const aiService = {
       throw ApiError.badRequest(
         "Enter a question"
       )
+    }
+
+    /*
+     * Several documents at once ("tds of\n1. a\n2. b …"): each item is
+     * searched on its own and the answer lists what was and wasn't found.
+     */
+    const list = documentId ? null : parseListRequest(question)
+    if (list && (list.typeTerms.length > 0 || isFetchRequest(question))) {
+      const allowedForList = await visibleCategoryIds(userId, role)
+      const perItem = await findListDocuments(list, userId, role, allowedForList, signal)
+      const foundCount = perItem.filter((r) => r.documents.length > 0).length
+
+      console.log(
+        `[ai:chat] list request: ${list.items.length} items, ${foundCount} found`
+      )
+
+      await activityService.log({
+        action: "AI_SEARCH",
+        actorName,
+        userId,
+        meta: {
+          question: logSnippet(question, 200),
+          mode: "fetch-list",
+          items: list.items.length,
+          results: foundCount,
+        },
+      })
+
+      return {
+        kind: "final",
+        answer: formatListAnswer(list, perItem),
+        citations: [],
+        results: listResultCards(perItem),
+        followups: [],
+      }
     }
 
     /*

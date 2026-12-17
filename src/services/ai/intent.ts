@@ -696,3 +696,99 @@ export function preferTitledSubjectMatches<T extends DocumentCandidate>(
       !documentTypeInTitle(document, intent)
   )
 }
+
+/* ------------------------------------------------------------------ */
+/* Multi-item requests: "give me tds of\n1. product a\n2. product b"   */
+/* ------------------------------------------------------------------ */
+
+export interface ListRequest {
+  /** Document-type words from the request line, e.g. ["tds"]. */
+  typeTerms: string[]
+  /** One entry per requested item, as the user wrote it. */
+  items: string[]
+}
+
+/** Numbered or bulleted line: "1. x", "2) x", "3- x", "- x", "• x". */
+const LIST_ITEM_LINE = /^\s*(?:\d{1,3}\s*[.):-]|[-*•])\s*(.+?)\s*$/
+
+/** "tdsof" / "coafor" typed without a space → "tds of" / "coa for". */
+export function splitGluedConnectors(text: string): string {
+  return text.replace(/\b([\p{L}]+?)(of|for)\b/giu, (whole, word: string, connector: string) =>
+    QUERY_DOCUMENT_TYPE_TERMS.has(word.toLowerCase()) ? `${word} ${connector}` : whole
+  )
+}
+
+function typeTermsOf(text: string): string[] {
+  return [
+    ...new Set(
+      specificWords(splitGluedConnectors(text)).filter((word) =>
+        QUERY_DOCUMENT_TYPE_TERMS.has(word)
+      )
+    ),
+  ]
+}
+
+/** An item needs at least one word that isn't a request/type word. */
+function hasSubject(item: string): boolean {
+  return specificWords(item).some((word) => !QUERY_DOCUMENT_TYPE_TERMS.has(word))
+}
+
+/**
+ * Recognise a request for several documents at once, either as numbered /
+ * bulleted lines or as a comma-separated list ("tds of a, b and c").
+ * Returns null for ordinary single-subject requests.
+ */
+export function parseListRequest(text: string, maxItems = 30): ListRequest | null {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+
+  const header: string[] = []
+  let items: string[] = []
+
+  for (const line of lines) {
+    const match = LIST_ITEM_LINE.exec(line)
+    if (match) items.push(match[1])
+    else if (items.length === 0) header.push(line)
+    // An unnumbered line inside the list is still an item.
+    else items.push(line)
+  }
+
+  let headerText = header.join(" ")
+
+  if (items.length < 2) {
+    // Comma / semicolon list on one line: "tds of a, b, c and d".
+    const flat = splitGluedConnectors(lines.join(" "))
+    const parts = flat.split(/\s*[,;]\s*/).filter(Boolean)
+    if (parts.length < 2) return null
+
+    // The last part may hold "x and y".
+    const last = parts.pop() as string
+    parts.push(...last.split(/\s+and\s+/i))
+
+    // The first part carries the request: "give me tds of a" → "a".
+    // Only "… of/for a, b, c" counts as a list; a comma elsewhere in an
+    // ordinary request ("tds of x, latest version") does not.
+    const first = parts[0]
+    const connector = /^(.*\b(?:of|for))\s+(.+)$/i.exec(first)
+    if (!connector) return null
+    headerText = connector[1]
+    parts[0] = connector[2]
+    // Two comma parts are too ambiguous ("x, latest version"); a one-line
+    // list needs at least three items. Numbered lists have no such limit.
+    if (parts.length < 3) return null
+    items = parts
+  }
+
+  items = items
+    .map((item) => item.replace(/\s+/g, " ").trim())
+    .filter(hasSubject)
+
+  if (items.length < 2) return null
+
+  return {
+    typeTerms: typeTermsOf(headerText),
+    items: items.slice(0, maxItems),
+  }
+}
